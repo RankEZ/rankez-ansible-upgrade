@@ -2,9 +2,11 @@
 """`rankez-upgrade doctor` - print resolved workspace paths and check the environment.
 
 Checks python deps (requests, python-dotenv), ansible, docker (for bundle
-building), and curl (for package download).
+building), and curl (for package download). Also verifies every offline
+bundle found in the workspace (bundle.json + tarball checksums).
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -20,6 +22,11 @@ try:
 except Exception:
     _manifest = None
     _MANIFEST = None
+
+try:
+    import bundle as _bundle  # noqa: E402
+except Exception:
+    _bundle = None
 
 
 def print_paths():
@@ -95,6 +102,45 @@ def print_upgrade_status():
                 print(f"  to latest    : {' -> '.join(steps) if steps else '(no path)'}")
 
 
+def print_bundles():
+    """Report the verification status of every offline bundle in the workspace.
+
+    A bundle is a directory under <workspace>/bundles/ containing bundle.json.
+    Verification re-hashes every tarball (bundle.py verify) - honest status,
+    but slow for multi-GB bundles.
+    """
+    ws = rc.workspace_dir() / "bundles"
+    print("\nBundles:")
+    if not ws.is_dir():
+        print("  (no bundles dir yet - run ./rankez-upgrade download)")
+        return
+    found = sorted(p for p in ws.iterdir()
+                   if p.is_dir() and (p / "bundle.json").is_file())
+    if not found:
+        print("  (none found under bundles/ - run ./rankez-upgrade download)")
+        return
+    for b in found:
+        if _bundle is None:
+            print(f"  [WARN] {b.name}: found but scripts/lib/bundle.py is "
+                  f"unavailable; cannot verify")
+            continue
+        try:
+            meta = json.loads((b / "bundle.json").read_text(encoding="utf-8"))
+            ctx = (f"release {meta.get('release_version', '?')}, os "
+                   f"{meta.get('target_os', '?')}, "
+                   f"{len(meta.get('components') or {})} component(s)")
+        except Exception:
+            ctx = "(bundle.json unreadable)"
+        ok, msgs = _bundle.verify_bundle(str(b))
+        fails = [m for m in msgs if m.startswith("FAIL")]
+        status = "OK" if ok else f"FAILED ({len(fails)} problem(s))"
+        print(f"  [{status}] {b.name}: {ctx}")
+        for m in fails[:5]:
+            print(f"           {m}")
+        if len(fails) > 5:
+            print(f"           ... and {len(fails) - 5} more")
+
+
 def check_python_deps():
     deps = {"requests": "requests", "python-dotenv": "dotenv"}
     missing = []
@@ -142,6 +188,7 @@ def main():
     print_paths()
     print_manifest()
     print_upgrade_status()
+    print_bundles()
     ok = check_environment()
     sys.exit(0 if ok else 1)
 

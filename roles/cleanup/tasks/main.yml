@@ -1,0 +1,64 @@
+---
+# Phase 6 CLEANUP - remove the staged files and print the final summary.
+#
+#   - delete the staging directory (tarballs + extracted packages) unless
+#     keep_staged=true,
+#   - print ONE summary on the control node: per host, the downtime seconds
+#     (shutdown start -> verify OK) and what happened to the staged files.
+#
+# The downtime facts (_downtime_start_epoch from the shutdown role,
+# _downtime_end_epoch from the verify role) persist across plays within the
+# same run; every lookup has a guard so a tag-filtered run (--tags cleanup)
+# still prints an honest summary.
+
+- name: Remove staged files (tarballs + extracted packages)
+  file:
+    path: "{{ remote_tmp_dir }}"
+    state: absent
+  when:
+    - not (keep_staged | bool)
+    - remote_tmp_dir is defined
+    - (remote_tmp_dir | length) > 1
+
+- name: Record cleanup status
+  set_fact:
+    _cleanup_status: >-
+      {%- if keep_staged | bool -%}
+        kept (keep_staged=true)
+      {%- elif remote_tmp_dir is defined and (remote_tmp_dir | length) > 1 -%}
+        removed
+      {%- else -%}
+        nothing to remove (remote_tmp_dir not set)
+      {%- endif -%}
+
+- name: Aggregate cleanup + downtime summary (control node)
+  set_fact:
+    _summary_rows: >-
+      {%- set rows = [] -%}
+      {%- for h in ansible_play_hosts -%}
+        {%- set start = hostvars[h].get('_downtime_start_epoch') -%}
+        {%- set end = hostvars[h].get('_downtime_end_epoch') -%}
+        {%- set secs = ((end | int) - (start | int))
+                       if (start is not none and end is not none) else none -%}
+        {%- set _ = rows.append({'host': h,
+                                 'downtime_start': hostvars[h].get('_downtime_start', '(not recorded)'),
+                                 'downtime_seconds': secs,
+                                 'staged': hostvars[h].get('_cleanup_status', '(unknown)')}) -%}
+      {%- endfor -%}
+      {{ rows }}
+  run_once: true
+  delegate_to: localhost
+
+- name: Print final upgrade summary
+  debug:
+    msg: |-
+      UPGRADE SUMMARY (target {{ upgrade_version | default('?') }})
+      {% for r in _summary_rows %}
+      {{ '%-24s  downtime: %-12s  staged files: %s' | format(
+           r.host,
+           (r.downtime_seconds ~ ' s') if r.downtime_seconds is not none else 'n/a',
+           r.staged) }}
+      {% endfor %}
+      Downtime = shutdown start -> post-upgrade verify OK.
+  run_once: true
+  delegate_to: localhost

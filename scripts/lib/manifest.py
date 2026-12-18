@@ -1,7 +1,6 @@
-"""Read the committed RankEZ release manifest (`manifest/releases.json`).
+"""Read the RankEZ release manifest, with auto-refresh from the canonical source.
 
-The manifest is generated LOCALLY by the maintainer via `tools/fetch_release_manifest.py`
-and committed to the repo. It records, per release version:
+The manifest records, per release version:
 
   * the per-component tarball versions (vault / pac / psm / cpm / cp, plus any
     informational `extra` components such as remoteapp / utility), and
@@ -12,10 +11,24 @@ This module is the single source of truth at upgrade time. Neither the download
 step nor the inventory/upgrade step guesses versions from the current date any
 more: they look them up here.
 
-Manifest location (first match wins):
-  1. `RANKEZ_MANIFEST_PATH`        -> explicit local file path
-  2. `RANKEZ_MANIFEST_URL`         -> fetch a remote manifest (JSON) over HTTPS
-  3. `<repo>/manifest/releases.json` (shipped in the repo, updated by `git pull`)
+Manifest resolution (first match wins):
+  1. an explicit `path` argument / `RANKEZ_MANIFEST_PATH`  -> local file
+  2. `RANKEZ_MANIFEST_URL`                                 -> fetch (JSON, HTTPS)
+  3. auto-refresh from the canonical onebox copy:
+       https://raw.githubusercontent.com/RankEZ/onebox/main/manifest/releases.json
+     (short timeout ~5s, no credentials, silent fall-through on any network
+     error; skipped entirely when RANKEZ_MANIFEST_OFFLINE=1)
+  4. cache <workspace>/manifest-cache.json (RANKEZ_UPGRADE_HOME, default
+     ~/.rankez-upgrade)
+  5. `<repo>/manifest/releases.json` (shipped in the repo)
+
+A fetched manifest is accepted only when its JSON is valid and its
+`schema_version` matches; the cache is replaced only when the fetched
+`generated_at` is at least as new as the cached/committed copy. Unless the
+committed file is actually used, a one-line stderr notice names the source
+used; a WARNING (with the fix hint) is printed when the manifest is older
+than `--stale-days` (default 90) or a requested version is not found.
+No credentials are ever used or printed (the raw fetch is anonymous).
 
 Component keys: the five tarball prefixes used by `prep_offline_bundle.sh` are
 `vault`, `pac`, `psm`, `cpm`, `cp`. Any OTHER Feishu component (remoteapp,
@@ -29,6 +42,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -46,12 +60,43 @@ TARBALL_COMPONENTS = ("vault", "pac", "psm", "cpm", "cp")
 # Staleness threshold used by `age()` / the CLI (`--stale-days`).
 DEFAULT_STALE_DAYS = 90
 
+# Canonical manifest: the onebox repo publishes it via public GitHub raw.
+CANONICAL_MANIFEST_URL = (
+    "https://raw.githubusercontent.com/RankEZ/onebox/main/manifest/releases.json"
+)
+# Auto-refresh uses a short timeout and never blocks an upgrade on the network.
+FETCH_TIMEOUT = 5
+CACHE_FILENAME = "manifest-cache.json"
+
+# Shown with every WARNING so the fix is never more than one line away.
+_FIX_HINT = (
+    "Fix: check network, run python3 tools/fetch_release_manifest.py, or sync "
+    "from onebox (" + CANONICAL_MANIFEST_URL + ")."
+)
+
 
 # --------------------------------------------------------------------------- paths
 def default_manifest_path() -> Path:
     """Return the shipped manifest inside this repository."""
     # scripts/lib/manifest.py -> parents[0]=lib, [1]=scripts, [2]=repo root.
     return Path(__file__).resolve().parents[2] / "manifest" / "releases.json"
+
+
+def workspace_dir() -> Path:
+    """Workspace root: mirrors rankez_common.py / lib/common.sh.
+
+    `RANKEZ_UPGRADE_HOME` when set, else `~/.rankez-upgrade`. Duplicated here
+    (rather than imported) so this module stays importable standalone.
+    """
+    env = os.environ.get("RANKEZ_UPGRADE_HOME")
+    if env:
+        return Path(env).expanduser()
+    return Path("~/.rankez-upgrade").expanduser()
+
+
+def cache_path() -> Path:
+    """Location of the auto-refresh cache inside the workspace."""
+    return workspace_dir() / CACHE_FILENAME
 
 
 def local_manifest_path() -> Path:
@@ -64,36 +109,203 @@ def local_manifest_path() -> Path:
     return default_manifest_path()
 
 
-def _fetch_url(url: str) -> dict:
+def offline_mode() -> bool:
+    """True when RANKEZ_MANIFEST_OFFLINE is set to a truthy value (anything but 0)."""
+    return os.environ.get("RANKEZ_MANIFEST_OFFLINE", "").strip() not in ("", "0")
+
+
+# --------------------------------------------------------------------------- fetching
+def _fetch_json(url: str, timeout: int) -> dict:
     if requests is None:
         raise RuntimeError("requests is not installed; cannot fetch a remote manifest")
-    r = requests.get(url, timeout=15)
+    r = requests.get(url, timeout=timeout)
     r.raise_for_status()
     return r.json()
 
 
-# --------------------------------------------------------------------------- loading
-def load(path: Optional[str] = None) -> dict:
-    """Load the manifest as a dict.
+def _fetch_url(url: str) -> dict:
+    """Fetch an explicit RANKEZ_MANIFEST_URL. Errors propagate (as today)."""
+    return _fetch_json(url, 15)
 
-    `path` (str/path-like) wins; otherwise RANKEZ_MANIFEST_URL (remote), else
-    RANKEZ_MANIFEST_PATH / the shipped repo file.
+
+def _fetch_canonical_silently() -> Optional[dict]:
+    """Auto-refresh from the canonical onebox raw URL.
+
+    Any failure (no network, timeout, HTTP error, invalid JSON, wrong
+    schema_version) returns None so the caller falls through silently.
+    No credentials are used or printed.
     """
-    if path:
-        return _read(Path(path))
-    url = os.environ.get("RANKEZ_MANIFEST_URL")
-    if url:
-        return _fetch_url(url)
-    return _read(local_manifest_path())
+    try:
+        m = _fetch_json(CANONICAL_MANIFEST_URL, FETCH_TIMEOUT)
+    except Exception:
+        return None
+    return m if schema_ok(m) else None
 
 
+# --------------------------------------------------------------------------- loading
 def _read(p: Path) -> dict:
     with open(p, encoding="utf-8") as f:
         return json.load(f)
 
 
+def _read_quiet(p: Path) -> Optional[dict]:
+    """Read + parse a local manifest, returning None instead of raising."""
+    try:
+        with open(p, encoding="utf-8") as f:
+            m = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return m if isinstance(m, dict) else None
+
+
 def schema_ok(m: dict) -> bool:
     return isinstance(m, dict) and m.get("schema_version") == SCHEMA_VERSION
+
+
+def _gen_key(m: Optional[dict]) -> datetime:
+    """Sortable age key for a manifest; missing/unparsable = oldest possible."""
+    g = generated_at(m) if m else None
+    return g or datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _write_cache(m: dict) -> None:
+    """Best-effort cache write. Never fails the upgrade over a cache problem."""
+    try:
+        p = cache_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            json.dumps(m, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def _best_local(committed: Optional[dict], cached: Optional[dict]):
+    """Newest of (cache, repo-committed); None when neither exists.
+
+    Returns (source, detail, manifest). On an exact generated_at tie the
+    cache wins (it was written from a live fetch).
+    """
+    candidates = []
+    if cached is not None:
+        candidates.append(("cache", str(cache_path()), cached))
+    if committed is not None:
+        candidates.append(("repo", str(default_manifest_path()), committed))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda c: _gen_key(c[2]))
+
+
+def resolve(
+    path: Optional[str] = None,
+    stale_days: int = DEFAULT_STALE_DAYS,
+    version=None,
+    quiet: bool = False,
+):
+    """Resolve and load the manifest. Returns ``(manifest, info)``.
+
+    ``info`` is ``{"source": <key>, "detail": <where>}`` with source one of
+    ``path`` / ``env-path`` / ``env-url`` / ``remote`` / ``cache`` / ``repo``.
+
+    Resolution order (first match wins):
+      a. ``path`` argument or ``RANKEZ_MANIFEST_PATH`` (explicit local file),
+      b. ``RANKEZ_MANIFEST_URL`` (fetch; errors propagate),
+      c. auto-refresh from the canonical onebox raw URL (skipped when
+         ``RANKEZ_MANIFEST_OFFLINE`` is set; silent fall-through on error),
+      d. the workspace cache ``manifest-cache.json``,
+      e. the repo-committed ``manifest/releases.json``.
+
+    Unless ``quiet``, prints a one-line stderr notice when the source is not
+    the committed file, a WARNING when the manifest is older than
+    ``stale_days``, and a WARNING for each requested ``version`` (str or list)
+    that is not in the manifest.
+    """
+    # (a) explicit local file
+    if path:
+        info = {"source": "path", "detail": str(Path(path))}
+        return _post(_read(Path(path)), info, stale_days, version, quiet)
+
+    override = os.environ.get("RANKEZ_MANIFEST_PATH")
+    if override:
+        p = Path(override).expanduser()
+        if p.exists():
+            info = {"source": "env-path", "detail": str(p)}
+            return _post(_read(p), info, stale_days, version, quiet)
+
+    # (b) explicit remote URL (today's behaviour: fetch, errors propagate)
+    url = os.environ.get("RANKEZ_MANIFEST_URL")
+    if url:
+        info = {"source": "env-url", "detail": url}
+        return _post(_fetch_url(url), info, stale_days, version, quiet)
+
+    # (c)-(e): auto-refresh, then cache, then the committed file.
+    committed_path = default_manifest_path()
+    committed = _read_quiet(committed_path)
+    cached = _read_quiet(cache_path())
+
+    remote = None if offline_mode() else _fetch_canonical_silently()
+    if remote is not None:
+        # Replace the cache only when the fetch is at least as new as the
+        # best local copy; otherwise keep the newer local one.
+        best = _best_local(committed, cached)
+        if _gen_key(remote) >= _gen_key(best[2] if best else None):
+            _write_cache(remote)
+            info = {"source": "remote", "detail": CANONICAL_MANIFEST_URL}
+            return _post(remote, info, stale_days, version, quiet)
+
+    best = _best_local(committed, cached)
+    if best is None:
+        raise FileNotFoundError(
+            "no release manifest found (neither the committed "
+            f"{committed_path} nor a cache at {cache_path()})"
+        )
+    source, detail, m = best
+    info = {"source": source, "detail": detail}
+    return _post(m, info, stale_days, version, quiet)
+
+
+def load(
+    path: Optional[str] = None,
+    stale_days: int = DEFAULT_STALE_DAYS,
+    version=None,
+    quiet: bool = False,
+) -> dict:
+    """Load the manifest as a dict (see resolve() for the source order)."""
+    return resolve(path=path, stale_days=stale_days, version=version,
+                   quiet=quiet)[0]
+
+
+def _as_versions(version) -> List[str]:
+    if version is None:
+        return []
+    if isinstance(version, str):
+        return [version]
+    return [str(v) for v in version]
+
+
+def _post(m: dict, info: dict, stale_days: int, version, quiet: bool):
+    """Emit the source notice / staleness / unknown-version warnings."""
+    if not quiet:
+        if info["source"] != "repo":
+            print(
+                f"manifest: source={info['source']} detail={info['detail']}",
+                file=sys.stderr,
+            )
+        age = age_days(m)
+        if age is not None and age > stale_days:
+            print(
+                f"WARNING: release manifest is {age} days old "
+                f"(older than {stale_days}; source={info['source']}). {_FIX_HINT}",
+                file=sys.stderr,
+            )
+        for v in _as_versions(version):
+            if v not in releases(m):
+                print(
+                    f"WARNING: version {v} not found in the release manifest "
+                    f"(source={info['source']}). {_FIX_HINT}",
+                    file=sys.stderr,
+                )
+    return m, info
 
 
 # --------------------------------------------------------------------------- helpers
@@ -199,9 +411,9 @@ def upgrade_path(m: dict, frm: str, to: str) -> Optional[List[str]]:
             if nxt in seen:
                 continue
             new_path = path + [nxt]
-            if nxt == to:
+            if new_path[-1] == to:
                 return new_path
-            seen.add(nxt)
+            seen.add(new_path[-1])
             queue.append(new_path)
     return None
 
@@ -271,6 +483,7 @@ def _cli(argv: List[str]) -> int:
     """Small CLI so bash scripts can query the manifest without duplicating logic.
 
     Usage:
+      manifest.py status
       manifest.py latest [--major N]
       manifest.py components <version>
       manifest.py tarball-version <version> <component> [fallback]
@@ -287,6 +500,25 @@ def _cli(argv: List[str]) -> int:
     cmd = args[0]
     rest = args[1:]
 
+    if cmd == "status":
+        try:
+            m, info = resolve(quiet=True)
+        except Exception as e:  # noqa: BLE001 - report any failure as unavailable
+            print(f"manifest: unavailable ({e})", file=sys.stderr)
+            return 1
+        ga = generated_at(m)
+        age = age_days(m)
+        lv = latest(m)
+        stale = ""
+        if age is not None and age > DEFAULT_STALE_DAYS:
+            stale = f"  [STALE: older than {DEFAULT_STALE_DAYS} days]"
+        print(f"source         : {info['source']} ({info['detail']})")
+        print(f"generated_at   : {ga.isoformat() if ga else '(unknown)'}")
+        print(f"latest         : {lv if lv else '(none)'}")
+        print(f"releases       : {len(releases(m))}")
+        print(f"age            : {str(age) + ' days' if age is not None else '(unknown)'}{stale}")
+        return 0
+
     if cmd == "path":
         print(str(local_manifest_path()))
         return 0
@@ -302,7 +534,7 @@ def _cli(argv: List[str]) -> int:
     if cmd == "components":
         if not rest:
             return 2
-        print(json.dumps(components(load(), rest[0]), sort_keys=True))
+        print(json.dumps(components(load(version=rest[0]), rest[0]), sort_keys=True))
         return 0
 
     if cmd == "tarball-version":
@@ -310,27 +542,27 @@ def _cli(argv: List[str]) -> int:
             return 2
         ver, comp = rest[0], rest[1]
         fallback = rest[2] if len(rest) > 2 else None
-        v = tarball_version(load(), ver, comp, fallback)
+        v = tarball_version(load(version=ver), ver, comp, fallback)
         print(v if v else "")
         return 0 if v else 1
 
     if cmd == "can-upgrade":
         if len(rest) < 2:
             return 2
-        ok = can_upgrade(load(), rest[0], rest[1])
+        ok = can_upgrade(load(version=[rest[0], rest[1]]), rest[0], rest[1])
         print("yes" if ok else "no")
         return 0 if ok else 1
 
     if cmd == "list-targets":
         if not rest:
             return 2
-        print("\n".join(list_targets(load(), rest[0])))
+        print("\n".join(list_targets(load(version=rest[0]), rest[0])))
         return 0
 
     if cmd == "upgrade-path":
         if len(rest) < 2:
             return 2
-        p = upgrade_path(load(), rest[0], rest[1])
+        p = upgrade_path(load(version=[rest[0], rest[1]]), rest[0], rest[1])
         if p is None:
             print("(none)")
             return 1
@@ -340,7 +572,7 @@ def _cli(argv: List[str]) -> int:
     if cmd == "suggest-steps":
         if len(rest) < 2:
             return 2
-        p = suggest_upgrade_steps(load(), rest[0], rest[1])
+        p = suggest_upgrade_steps(load(version=[rest[0], rest[1]]), rest[0], rest[1])
         if p is None:
             print("(none)")
             return 1
@@ -351,7 +583,7 @@ def _cli(argv: List[str]) -> int:
         stale = DEFAULT_STALE_DAYS
         if "--stale-days" in rest:
             stale = int(rest[rest.index("--stale-days") + 1])
-        days = age_days(load())
+        days = age_days(load(stale_days=stale))
         if days is None:
             print("(unknown)")
             return 0
@@ -362,5 +594,4 @@ def _cli(argv: List[str]) -> int:
 
 
 if __name__ == "__main__":  # pragma: no cover
-    import sys
     sys.exit(_cli(sys.argv))

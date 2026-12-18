@@ -62,6 +62,8 @@ def _workspace(tmp_path):
         "RANKEZ_UPGRADE_HOME": str(ws),
         "PATH": f"{fakebin}:{os.environ['PATH']}",
         "FAKE_LOG": str(log),
+        # Hermetic: the manifest resolver must not touch the network in tests.
+        "RANKEZ_MANIFEST_OFFLINE": "1",
     }
     return ws, env, log
 
@@ -197,7 +199,7 @@ def test_doctor_reports_bundle_verification(tmp_path):
         b"damaged!"
     )
 
-    env = {"RANKEZ_UPGRADE_HOME": str(ws)}
+    env = {"RANKEZ_UPGRADE_HOME": str(ws), "RANKEZ_MANIFEST_OFFLINE": "1"}
     r = _run([sys.executable, str(REPO / "scripts" / "rankez_doctor.py")], env=env)
     out = r.stdout
     assert "Bundles:" in out

@@ -1,9 +1,3 @@
 ---
-# Post-upgrade verification tuning; override in the inventory ([all:vars])
-# or with -e.
-
-# TCP ports that must answer again after the upgrade.
-verify_service_ports: [443]
-
-# Seconds to wait for each TCP probe before reporting it as failed.
-verify_connectivity_timeout: 5
+# Post-upgrade verification: nothing to tune at the moment.
+# (The vault<->frontend TCP probe was removed: 443 is PAC, not a vault port.)

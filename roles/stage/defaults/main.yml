@@ -1,0 +1,21 @@
+---
+# Staging behaviour; override in the inventory ([all:vars]) or with -e.
+
+# Install sub-directory under install_path for each component. Used to locate
+# the config that gets backed up before staging. Adjust if your layout differs.
+component_install_dirs:
+  vault: vault
+  pac: pac
+  psm: psm
+  cpm: cpm
+  cp: credprov
+
+# Relative paths (files or directories) under <install_path>/<component dir>/
+# that are copied to <install_path>/<component dir>/backup-<timestamp>/ before
+# staging. Extend per deployment as needed.
+config_backup_dirs:
+  - install.conf
+  - conf
+  - docker-compose.yml
+  - bin/docker-compose.yml
+  - .env

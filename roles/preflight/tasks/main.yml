@@ -451,6 +451,8 @@
   tags: [check]
 
 - name: Abort if any preflight check failed
+  # run_once: the aggregate table above already covers every host, so the
+  # abort message must be printed ONCE (it used to repeat per host).
   fail:
     msg: |-
       PREFLIGHT FAILED - aborting before any change is made to the targets.
@@ -460,4 +462,5 @@
       {% endfor %}
       Fix the issues above and re-run './rankez-upgrade check'.
   when: _all_checks | selectattr('status', 'equalto', 'FAIL') | list | length > 0
+  run_once: true
   tags: [check]

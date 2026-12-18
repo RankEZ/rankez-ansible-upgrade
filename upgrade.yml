@@ -15,8 +15,18 @@
 #   Shutdown  (targets)                  frontends -> dr-manager -> vault;
 #                                        downtime start recorded
 #   Upgrade   vaults (serial) -> frontend (PAC/PSM/CPM) -> CP
+#   Verify    (targets, read-only)       containers up, reported version ==
+#                                        target, service ports answer; on
+#                                        failure: rollback guidance, no
+#                                        auto-rollback (aborts before cleanup)
+#   Cleanup   (targets)                  remove staged tarballs/tmp dir
+#                                        (unless keep_staged), final summary
+#                                        incl. downtime seconds
 #
 # check.yml runs Plan + Preflight only (phases 0-1).
+# Phase modes via tags: --tags check        = phases 0-1 (same as check.yml)
+#                       --tags check,stage  = phases 0-2 (pre-stage, no
+#                                              confirm, no downtime)
 
 - name: Plan (read bundle metadata, verify checksums, compare with target)
   import_playbook: plan.yml
@@ -29,12 +39,14 @@
   gather_facts: no
   become: yes
   any_errors_fatal: true  # a staging failure must NOT reach the shutdown phase
+  tags: [stage]
   roles:
     - stage
 
 - name: Confirm upgrade (operator)
   hosts: all
   gather_facts: no
+  tags: [cutover]
   vars:
     ansible_become: false  # confirmation happens on the control node only
   tasks:
@@ -87,6 +99,7 @@
   hosts: all
   gather_facts: no
   become: yes
+  tags: [cutover]
   roles:
     - shutdown
 
@@ -95,6 +108,7 @@
   gather_facts: no
   become: yes
   serial: 1
+  tags: [cutover]
   roles:
     - upgrade_vault
 
@@ -102,6 +116,7 @@
   hosts: frontend
   gather_facts: no
   become: yes
+  tags: [cutover]
   roles:
     - upgrade_frontend
 
@@ -109,5 +124,25 @@
   hosts: frontend
   gather_facts: no
   become: yes
+  tags: [cutover]
   roles:
     - upgrade_cp
+
+- name: Post-upgrade Verify (containers, versions, ports)
+  hosts: all
+  gather_facts: no
+  become: yes
+  # A failed verify aborts the run BEFORE cleanup: staged tarballs, config
+  # backups and extracted packages are kept for forensics / rollback.
+  any_errors_fatal: true
+  tags: [verify]
+  roles:
+    - verify
+
+- name: Cleanup staged files + final summary
+  hosts: all
+  gather_facts: no
+  become: yes
+  tags: [cleanup]
+  roles:
+    - cleanup

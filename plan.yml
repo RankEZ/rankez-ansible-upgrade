@@ -17,6 +17,7 @@
   hosts: all
   gather_facts: no
   any_errors_fatal: true
+  tags: [check]  # phase 0-1 modes: --tags check / --tags check,stage
   vars:
     ansible_become: false  # the plan never touches targets (inventory may set become=yes)
   tasks:

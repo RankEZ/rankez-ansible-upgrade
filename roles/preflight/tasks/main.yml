@@ -292,23 +292,31 @@
   tags: [check]
 
 # ----------------------------------------------------------- connectivity
-- name: Build vault <-> frontend probe list
+- name: Build role-aware vault <-> frontend probe list (this host only)
+  # Only the ports each side really listens on (preflight_role_ports);
+  # each probe runs FROM its src host, so every host records only its own
+  # probes (the old flat 443 list ran every probe on every host and probed
+  # a port the vaults never listen on).
   set_fact:
     _conn_probes: >-
       {%- set probes = [] -%}
       {%- for v in groups.get('vaults', []) -%}
-        {%- for f in groups.get('frontend', []) -%}
-          {%- for p in preflight_connectivity_ports -%}
-            {%- set _ = probes.append({'src': v, 'dst': f, 'port': p}) -%}
+        {%- if inventory_hostname == v -%}
+          {%- for f in groups.get('frontend', []) -%}
+            {%- for p in preflight_role_ports.vault_to_frontend | default([]) -%}
+              {%- set _ = probes.append({'src': v, 'dst': f, 'port': p}) -%}
+            {%- endfor -%}
           {%- endfor -%}
-        {%- endfor -%}
+        {%- endif -%}
       {%- endfor -%}
       {%- for f in groups.get('frontend', []) -%}
-        {%- for v in groups.get('vaults', []) -%}
-          {%- for p in preflight_connectivity_ports -%}
-            {%- set _ = probes.append({'src': f, 'dst': v, 'port': p}) -%}
+        {%- if inventory_hostname == f -%}
+          {%- for v in groups.get('vaults', []) -%}
+            {%- for p in preflight_role_ports.frontend_to_vault | default([]) -%}
+              {%- set _ = probes.append({'src': f, 'dst': v, 'port': p}) -%}
+            {%- endfor -%}
           {%- endfor -%}
-        {%- endfor -%}
+        {%- endif -%}
       {%- endfor -%}
       {{ probes }}
   tags: [check]
@@ -335,16 +343,35 @@
   tags: [check]
 
 - name: Record connectivity probes
+  # CLOSED is WARN by default (preflight runs while the system is live and
+  # a service may legitimately be down); set preflight_connectivity_strict
+  # to true to make closed probes fatal.
   set_fact:
     _preflight_checks: "{{ (_preflight_checks | default([])) + [
         {'name': 'tcp ' ~ item.item.src ~ ' -> ' ~ item.item.dst ~ ':' ~ item.item.port,
-         'status': 'PASS' if (item.stdout | default('') | trim) == 'OPEN' else 'FAIL',
+         'status': 'PASS' if (item.stdout | default('') | trim) == 'OPEN'
+                   else ('FAIL' if preflight_connectivity_strict | bool else 'WARN'),
          'detail': 'port reachable' if (item.stdout | default('') | trim) == 'OPEN'
                    else 'port CLOSED or unreachable within '
-                        ~ (preflight_connectivity_timeout | string) ~ 's'}] }}"
+                        ~ (preflight_connectivity_timeout | string) ~ 's'
+                        ~ ('' if preflight_connectivity_strict | bool
+                           else ' (WARN: service may legitimately be down; '
+                                ~ 'set preflight_connectivity_strict=true to fail)')}] }}"
   loop: "{{ chk_conn.results | default([]) }}"
   loop_control:
     label: "{{ item.item.src }} -> {{ item.item.dst }}:{{ item.item.port }}"
+  when: not (item.skipped | default(false))
+  tags: [check]
+
+- name: Note skipped connectivity probes
+  set_fact:
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'tcp vault <-> frontend probes',
+         'status': 'SKIP',
+         'detail': 'preflight_role_ports is empty - probes skipped (443 is the '
+                   ~ 'PAC web UI, not a vault listener; set frontend_to_vault / '
+                   ~ 'vault_to_frontend to enable)'}] }}"
+  when: _conn_probes | length == 0
   tags: [check]
 
 # ---------------------------------------------------- baseline + clock skew

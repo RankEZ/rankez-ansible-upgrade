@@ -160,6 +160,11 @@
       - "{{ _bundle_meta.os_family | default('') }}"
   delegate_to: localhost
   become: false
+  # The inventory sets ansible_become=yes for the targets; a host VARIABLE beats
+  # the `become:` keyword, so override the variable too or sudo runs on the
+  # control node ("sudo: a password is required").
+  vars:
+    ansible_become: false
   register: chk_osmatch
   changed_when: false
   failed_when: false

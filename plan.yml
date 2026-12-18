@@ -1,0 +1,219 @@
+---
+# Phase 0 PLAN (read-only; nothing on the targets is touched).
+#
+# Runs entirely on the control node (every task delegates to localhost):
+#   - upgrade-path check via the release manifest,
+#   - locate + read bundle.json, re-verify every tarball with
+#     scripts/lib/bundle.py verify,
+#   - compare the bundle against the requested upgrade (release version,
+#     per-component versions, CP flag),
+#   - compute the per-host staging plan (_host_components, _stage_packages,
+#     _stage_bytes) used by the preflight disk math and the stage role.
+#
+# any_errors_fatal aborts the WHOLE run on the first problem, before the
+# preflight/stage/shutdown plays can do anything.
+
+- name: Plan (read bundle metadata, verify checksums, compare with target)
+  hosts: all
+  gather_facts: no
+  any_errors_fatal: true
+  vars:
+    ansible_become: false  # the plan never touches targets (inventory may set become=yes)
+  tasks:
+    - name: Assert a bundle directory is configured
+      assert:
+        that:
+          - local_bundle_dir is defined
+          - local_bundle_dir | length > 0
+        fail_msg: >-
+          local_bundle_dir is not set. Point it at the bundle directory (or its
+          packages/ folder) produced by ./scripts/prep_offline_bundle.sh, e.g.
+          local_bundle_dir=/path/to/.rankez-upgrade/bundles/<name>
+        quiet: true
+
+    - name: Assert upgrade path is supported (single hop)
+      command: >-
+        python3 "{{ playbook_dir }}/scripts/lib/manifest.py"
+        can-upgrade "{{ current_version | default('unknown') }}" "{{ upgrade_version }}"
+      register: _path_check
+      delegate_to: localhost
+      run_once: true
+      changed_when: false
+      failed_when: false
+      when: current_version | default('unknown') != 'unknown'
+
+    - name: Fail on unsupported direct upgrade path
+      fail:
+        msg: >-
+          Unsupported direct upgrade path {{ current_version | default('unknown') }}
+          -> {{ upgrade_version }}. Run './rankez-upgrade plan' to see the multi-hop
+          route, or re-run with --force to bypass.
+      when:
+        - current_version | default('unknown') != 'unknown'
+        - _path_check.rc | default(0) != 0
+      delegate_to: localhost
+      run_once: true
+
+    - name: Locate bundle.json (bundle dir, or the packages dir's parent)
+      stat:
+        path: "{{ item }}/bundle.json"
+      loop:
+        - "{{ local_bundle_dir | realpath }}"
+        - "{{ local_bundle_dir | realpath | dirname }}"
+      register: _bundle_root_stat
+      delegate_to: localhost
+      run_once: true
+
+    - name: Fail when no bundle.json was found
+      fail:
+        msg: >-
+          No bundle.json found in '{{ local_bundle_dir }}' (nor in its parent).
+          The bundle must be produced by ./scripts/prep_offline_bundle.sh
+          (or ./rankez-upgrade download), which writes bundle.json +
+          packages/SHA256SUMS next to the tarballs. Re-run the download step.
+      when: _bundle_root_stat.results | rejectattr('stat.exists') | list | length == 2
+      delegate_to: localhost
+      run_once: true
+
+    - name: Record bundle root
+      set_fact:
+        _bundle_root: "{{ (_bundle_root_stat.results
+                           | selectattr('stat.exists')
+                           | map(attribute='item')
+                           | first) }}"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Read bundle.json
+      slurp:
+        src: "{{ _bundle_root }}/bundle.json"
+      register: _bundle_slurp
+      delegate_to: localhost
+      run_once: true
+
+    - name: Parse bundle metadata
+      set_fact:
+        _bundle_meta: "{{ (_bundle_slurp.content | b64decode) | from_json }}"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Verify bundle checksums (bundle.py verify)
+      command: python3 "{{ playbook_dir }}/scripts/lib/bundle.py" verify "{{ _bundle_root }}"
+      register: _bundle_verify
+      delegate_to: localhost
+      run_once: true
+      changed_when: false
+      failed_when: false
+
+    - name: Fail when bundle verification fails
+      fail:
+        msg: |-
+          Bundle verification FAILED for {{ _bundle_root }}:
+          {{ _bundle_verify.stdout | default('') }}
+          A missing or corrupt tarball means the run aborts here, before any
+          service is touched. Regenerate the bundle with
+          ./scripts/prep_offline_bundle.sh, or point local_bundle_dir at a
+          healthy bundle.
+      when: _bundle_verify.rc | default(1) != 0
+      delegate_to: localhost
+      run_once: true
+
+    - name: Fail when the bundle targets a different release
+      fail:
+        msg: >-
+          Bundle {{ _bundle_root }} targets release {{ _bundle_meta.release_version }},
+          but upgrade_version is {{ upgrade_version }}. Download the bundle for
+          {{ upgrade_version }}: ./scripts/prep_offline_bundle.sh --version {{ upgrade_version }}
+      when: _bundle_meta.release_version | default('') != upgrade_version
+      delegate_to: localhost
+      run_once: true
+
+    - name: Fail when bundle components do not match the deployment
+      vars:
+        _comp_versions: "{{ component_versions | default({}) }}"
+        _used_components: >-
+          {{ (['vault'] if groups.get('vaults') else [])
+             + (['pac'] if groups.get('pac') else [])
+             + (['psm'] if groups.get('psm') else [])
+             + (['cpm'] if groups.get('cpm') else [])
+             + (['cp'] if groups.get('cp') else []) }}
+        _mismatches: >-
+          {%- set bad = [] -%}
+          {%- for comp in _used_components -%}
+            {%- set entry = _bundle_meta.components.get(comp) -%}
+            {%- if entry is none -%}
+              {%- set _ = bad.append(comp ~ ': required by the inventory but not in the bundle '
+                                     ~ '(expected pam-' ~ comp ~ '-'
+                                     ~ (_comp_versions.get(comp, upgrade_version)) ~ '.tar.gz)') -%}
+            {%- elif entry.version != _comp_versions.get(comp, upgrade_version) -%}
+              {%- set _ = bad.append(comp ~ ': bundle has version ' ~ entry.version
+                                     ~ ', deployment expects '
+                                     ~ (_comp_versions.get(comp, upgrade_version))) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ bad }}
+      fail:
+        msg: |-
+          Bundle does not match the deployment:
+          {% for m in _mismatches %}
+            - {{ m }}
+          {% endfor %}
+          Re-download the bundle for the requested versions, or align
+          component_versions in the inventory with the bundle.
+      when: _mismatches | length > 0
+      delegate_to: localhost
+      run_once: true
+
+    - name: Fail when CP is required but the bundle has no CP package
+      fail:
+        msg: >-
+          The inventory has a 'cp' group but the bundle was built without CP
+          (include_cp={{ _bundle_meta.include_cp | default(false) }}). Re-run
+          ./scripts/prep_offline_bundle.sh with --with-cp.
+      when:
+        - (groups.get('cp', []) | length) > 0
+        - "'cp' not in _bundle_meta.components"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Warn when the bundle carries a CP package but no cp group exists
+      debug:
+        msg: >-
+          WARNING: the bundle includes a CP package but the inventory has no
+          'cp' group; the CP tarball will not be staged.
+      when:
+        - (groups.get('cp', []) | length) == 0
+        - "'cp' in _bundle_meta.components"
+      delegate_to: localhost
+      run_once: true
+
+    # Per-host facts: which components/tarballs this host needs. Consumed by
+    # the preflight disk math and the stage role.
+    - name: Compute components present on this host
+      set_fact:
+        _host_components: >-
+          {{ (['vault'] if inventory_hostname in groups.get('vaults', []) else [])
+             + (['pac'] if inventory_hostname in groups.get('pac', []) else [])
+             + (['psm'] if inventory_hostname in groups.get('psm', []) else [])
+             + (['cpm'] if inventory_hostname in groups.get('cpm', []) else [])
+             + (['cp'] if inventory_hostname in groups.get('cp', []) else []) }}
+
+    - name: Compute packages this host needs to stage
+      set_fact:
+        _stage_packages: >-
+          {%- set pkgs = [] -%}
+          {%- for comp in _host_components -%}
+            {%- if comp in _bundle_meta.components -%}
+              {%- set e = _bundle_meta.components[comp] -%}
+              {%- set _ = pkgs.append({'comp': comp,
+                                       'file': e.file,
+                                       'version': e.version,
+                                       'size': e.size,
+                                       'sha256': e.sha256}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ pkgs }}
+
+    - name: Compute total bytes this host must stage
+      set_fact:
+        _stage_bytes: "{{ _stage_packages | map(attribute='size') | sum }}"

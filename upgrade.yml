@@ -1,88 +1,42 @@
 ---
-- name: Assert upgrade path is supported (single hop)
+# Smart upgrade flow: every check and every file copy happens BEFORE any
+# service is stopped. Downtime only starts in the Shutdown phase.
+#
+#   Plan      (control node, read-only)  bundle.json + bundle.py verify +
+#                                        release/component/CP match, per-host
+#                                        staging plan
+#   Preflight (targets, read-only)       tooling, OS/arch vs bundle, disk math
+#                                        from real tarball sizes, vault<->frontend
+#                                        reachability, baseline snapshot, clock
+#                                        skew; one aggregate table, all failures
+#   Stage     (targets, no service impact) copy needed tarballs, sha256 verify
+#                                        on host, config backups
+#   Confirm   (operator)                 type target version; VM snapshot pause
+#   Shutdown  (targets)                  frontends -> dr-manager -> vault;
+#                                        downtime start recorded
+#   Upgrade   vaults (serial) -> frontend (PAC/PSM/CPM) -> CP
+#
+# check.yml runs Plan + Preflight only (phases 0-1).
+
+- name: Plan (read bundle metadata, verify checksums, compare with target)
+  import_playbook: plan.yml
+
+- name: Preflight checks (read-only)
+  import_playbook: preflight.yml
+
+- name: Stage packages and config backups (no service impact)
   hosts: all
   gather_facts: no
-  tasks:
-    - name: Verify can_upgrade(current, target) via the manifest
-      command: >-
-        python3 "{{ playbook_dir }}/scripts/lib/manifest.py"
-        can-upgrade "{{ current_version | default('unknown') }}" "{{ upgrade_version }}"
-      register: _path_check
-      delegate_to: localhost
-      vars: { ansible_become: false }  # control node: no sudo (inventory sets ansible_become=yes for targets)
-      run_once: yes
-      changed_when: false
-      failed_when: false
-      when: current_version | default('unknown') != 'unknown'
-      tags: [always]
+  become: yes
+  any_errors_fatal: true  # a staging failure must NOT reach the shutdown phase
+  roles:
+    - stage
 
-    - name: Fail on unsupported direct upgrade path
-      fail:
-        msg: >-
-          Unsupported direct upgrade path {{ current_version | default('unknown') }}
-          -> {{ upgrade_version }}. Run './rankez-upgrade plan' to see the multi-hop
-          route, or re-run with --force to bypass.
-      when:
-        - current_version | default('unknown') != 'unknown'
-        - _path_check.rc | default(0) != 0
-      delegate_to: localhost
-      vars: { ansible_become: false }  # control node: no sudo (inventory sets ansible_become=yes for targets)
-      run_once: yes
-      tags: [always]
-
-- name: Verify local upgrade bundle (packages present on control node)
+- name: Confirm upgrade (operator)
   hosts: all
   gather_facts: no
-  tasks:
-    - name: Resolve per-component tarball versions from the manifest
-      command: >-
-        python3 "{{ playbook_dir }}/scripts/lib/manifest.py" components "{{ upgrade_version }}"
-      register: _manifest_comps
-      delegate_to: localhost
-      vars: { ansible_become: false }  # control node: no sudo (inventory sets ansible_become=yes for targets)
-      run_once: yes
-      changed_when: false
-      failed_when: false
-      tags: [always]
-
-    - name: Build list of required package names from groups present
-      set_fact:
-        _required_pkgs: "{{ ['vault'] + (['pac'] if groups.get('pac') else []) + (['psm'] if groups.get('psm') else []) + (['cpm'] if groups.get('cpm') else []) + (['cp'] if groups.get('cp') else []) }}"
-        _component_versions: >-
-          {{ (_manifest_comps.stdout | default('{}') | from_json)
-             | combine(component_versions | default({}))
-             | default({}) }}
-      delegate_to: localhost
-      vars: { ansible_become: false }  # control node: no sudo (inventory sets ansible_become=yes for targets)
-      run_once: yes
-
-    - name: Assert required tarballs exist locally
-      stat:
-        path: "{{ local_bundle_dir | realpath }}/pam-{{ item }}-{{ _component_versions[item] | default(upgrade_version) }}.tar.gz"
-      register: _pkg_check
-      delegate_to: localhost
-      vars: { ansible_become: false }  # control node: no sudo (inventory sets ansible_become=yes for targets)
-      run_once: yes
-      loop: "{{ _required_pkgs }}"
-
-    - name: Fail if a required tarball is missing
-      fail:
-        msg: >-
-          Missing upgrade package '{{ item.item }}'. Expected at
-          '{{ item.stat.path }}'. If this component is not part of your
-          deployment, remove its group from the inventory; otherwise run
-          ./scripts/prep_offline_bundle.sh (or ./rankez-upgrade download
-          [--with-cp]) to generate it, or pass --bundle-dir to point at the
-          packages/ folder.
-      when: not (item.stat.exists | default(false))
-      delegate_to: localhost
-      vars: { ansible_become: false }  # control node: no sudo (inventory sets ansible_become=yes for targets)
-      run_once: yes
-      loop: "{{ _pkg_check.results }}"
-
-- name: Upgrade plan and confirmation
-  hosts: all
-  gather_facts: no
+  vars:
+    ansible_become: false  # confirmation happens on the control node only
   tasks:
     - name: Compute host counts
       set_fact:
@@ -90,27 +44,25 @@
         _vault_hosts: "{{ groups.get('vaults', []) | length }}"
         _frontend_hosts: "{{ groups.get('frontend', []) | length }}"
       delegate_to: localhost
-      vars: { ansible_become: false }  # control node: no sudo (inventory sets ansible_become=yes for targets)
       run_once: yes
 
     - name: Print planned upgrade order (dry-run summary)
       debug:
         msg: >-
-          PLAN: upgrade {{ _total_hosts }} host(s) from {{ current_version | default('unknown') }}
-          to {{ upgrade_version }}. Order: verify bundle -> preflight (pause for VM snapshot)
-          -> graceful shutdown -> transfer packages -> upgrade vaults ({{ _vault_hosts }}, serial)
-          -> upgrade frontend PAC/PSM/CPM ({{ _frontend_hosts }}) -> upgrade CP.
+          PLAN: all packages for {{ _total_hosts }} host(s) are staged and
+          verified. Order: confirm -> graceful shutdown (frontends ->
+          dr-manager -> vault) -> upgrade vaults ({{ _vault_hosts }}, serial)
+          -> upgrade frontend PAC/PSM/CPM ({{ _frontend_hosts }}) -> upgrade
+          CP. Downtime starts only after this confirmation.
       delegate_to: localhost
-      vars: { ansible_become: false }  # control node: no sudo (inventory sets ansible_become=yes for targets)
       run_once: yes
 
     - name: Confirm before proceeding
       pause:
-        prompt: "About to upgrade {{ _total_hosts }} host(s) from {{ current_version | default('unknown') }} to {{ upgrade_version }}. Type the target version ({{ upgrade_version }}) to continue:"
+        prompt: "About to upgrade {{ _total_hosts }} host(s) to {{ upgrade_version }}. Type the target version ({{ upgrade_version }}) to continue:"
         echo: yes
       register: _confirm
       delegate_to: localhost
-      vars: { ansible_become: false }  # control node: no sudo (inventory sets ansible_become=yes for targets)
       run_once: yes
       when: not ansible_check_mode
 
@@ -121,26 +73,26 @@
         - not ansible_check_mode
         - _confirm.user_input | default('') | trim != upgrade_version
 
-- name: Preflight Checks
-  hosts: all
-  become: yes
-  roles:
-    - preflight
+    - name: Pause for VM snapshot
+      pause:
+        prompt: >-
+          All packages are staged and verified on every host. Take VM snapshots
+          of the targets now (services are still running; the shutdown phase
+          stops them next). Press Enter to continue...
+      delegate_to: localhost
+      run_once: yes
+      when: not ansible_check_mode
 
 - name: Graceful Shutdown
   hosts: all
+  gather_facts: no
   become: yes
   roles:
     - shutdown
 
-- name: Transfer Packages
-  hosts: all
-  become: yes
-  roles:
-    - copy_packages
-
 - name: Upgrade Vaults
   hosts: vaults
+  gather_facts: no
   become: yes
   serial: 1
   roles:
@@ -148,12 +100,14 @@
 
 - name: Upgrade Frontend (PAC, PSM, CPM)
   hosts: frontend
+  gather_facts: no
   become: yes
   roles:
     - upgrade_frontend
 
 - name: Upgrade Credential Provider (CP)
   hosts: frontend
+  gather_facts: no
   become: yes
   roles:
     - upgrade_cp

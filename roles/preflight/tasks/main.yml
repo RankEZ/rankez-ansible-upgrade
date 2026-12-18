@@ -107,6 +107,7 @@
   shell: |
     . /etc/os-release 2>/dev/null || true
     echo "ID=${ID:-unknown}"
+    echo "ID_LIKE=${ID_LIKE:-}"
     echo "VERSION_ID=${VERSION_ID:-unknown}"
   register: chk_osrelease
   changed_when: false
@@ -126,10 +127,8 @@
       {{ out }}
   tags: [check]
 
-- name: Parse bundle target OS into family + major
+- name: Parse bundle system_deps arch
   set_fact:
-    _bundle_os_family: "{{ (_bundle_meta.target_os | default('') | regex_search('^[a-zA-Z]+') | default('', true)) }}"
-    _bundle_os_major: "{{ (_bundle_meta.target_os | default('') | regex_search('[0-9]+') | default('', true)) }}"
     _bundle_arch: "{{ _bundle_meta.system_deps.arch | default('', true) }}"
   tags: [check]
 
@@ -140,17 +139,41 @@
   failed_when: false
   tags: [check]
 
+- name: Match target OS against bundle (helper on the control node)
+  # Family + major comparison, NOT a literal ID != family test: an
+  # Oracle Linux target has os-release ID "ol", which belongs to the rhel
+  # family, so "ol" vs bundle "rhel9" must PASS. The logic lives in
+  # scripts/lib/osmatch.py so it is unit-testable (tests/test_osmatch.py);
+  # it runs on the control node (read-only, no root needed).
+  command:
+    argv:
+      - "{{ playbook_dir }}/scripts/lib/osmatch.py"
+      - --id
+      - "{{ _osrelease.ID | default('unknown') }}"
+      - --id-like
+      - "{{ _osrelease.ID_LIKE | default('') }}"
+      - --version-id
+      - "{{ _osrelease.VERSION_ID | default('unknown') }}"
+      - --target-os
+      - "{{ _bundle_meta.target_os | default('') }}"
+      - --os-family
+      - "{{ _bundle_meta.os_family | default('') }}"
+  delegate_to: localhost
+  become: false
+  register: chk_osmatch
+  changed_when: false
+  failed_when: false
+  tags: [check]
+
 - name: Record OS match check
   set_fact:
     _preflight_checks: "{{ (_preflight_checks | default([])) + [
-        {'name': 'OS matches bundle (' ~ (_bundle_meta.target_os | default('?')) ~ ')',
-         'status': 'FAIL' if ((_bundle_os_family | length) == 0
-                              or (_osrelease.ID | default('unknown')) != _bundle_os_family
-                              or not ((_osrelease.VERSION_ID | default('')) | string).startswith(_bundle_os_major))
-                   else 'PASS',
-         'detail': 'target ' ~ (_osrelease.ID | default('unknown')) ~ ' ' ~ (_osrelease.VERSION_ID | default('?'))
-                   ~ ' vs bundle target_os ' ~ (_bundle_meta.target_os | default('?'))
-                   ~ ' (family ' ~ _bundle_os_family ~ ', major ' ~ _bundle_os_major ~ ')'}] }}"
+        {'name': 'OS matches bundle (' ~ (_bundle_meta.target_os | default(_bundle_meta.os_family | default('?'))) ~ ')',
+         'status': 'PASS' if (chk_osmatch.rc | default(2)) == 0 else 'FAIL',
+         'detail': ((chk_osmatch.stdout | default('') | trim)
+                    if ((chk_osmatch.stdout | default('') | trim) | length) > 0
+                    else 'could not evaluate: '
+                         ~ (chk_osmatch.stderr | default(chk_osmatch.msg | default('helper error')) | string | trim))}] }}"
   tags: [check]
 
 - name: Record arch match check

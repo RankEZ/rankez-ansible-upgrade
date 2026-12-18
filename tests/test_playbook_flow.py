@@ -103,8 +103,14 @@ def test_task_order_puts_shutdown_after_stage():
     i_confirm = play_idx("Confirm upgrade")
     i_shutdown = play_idx("Graceful Shutdown")
     i_vaults = play_idx("Upgrade Vaults")
+    i_frontend = play_idx("Upgrade Frontend")
+    i_cp = play_idx("Upgrade Credential Provider")
+    i_verify = play_idx("Post-upgrade Verify")
+    i_cleanup = play_idx("Cleanup staged files")
 
     assert i_plan < i_preflight < i_stage < i_confirm < i_shutdown < i_vaults
+    # verify + cleanup come last, after every upgrade play.
+    assert i_vaults < i_frontend < i_cp < i_verify < i_cleanup
 
     # No stop/shutdown-like task anywhere before staging is done.
     first_stage = tasks.index("stage : Create staging directory")
@@ -120,6 +126,54 @@ def test_task_order_puts_shutdown_after_stage():
         t.startswith("preflight :") and re.search(r"(?i)\bstop\b|pause", t)
         for t in tasks
     )
+
+
+def test_phase_tags_wired():
+    """Every phase play carries its tag: check/stage/cutover/verify/cleanup."""
+    r = _run(["ansible-playbook", "--list-tasks", "-i", str(INVENTORY), "upgrade.yml"])
+    assert r.returncode == 0, r.stderr
+
+    # play lines look like:  play #N (<hosts>): <name>\tTAGS: [<tags>]
+    play_tags = re.findall(
+        r"^  play #\d+ \([^)]*\): (.+?)\tTAGS: \[([^\]]*)\]", r.stdout, re.M
+    )
+    assert play_tags, "no play/TAGS lines found in --list-tasks output"
+
+    def tags_of(prefix):
+        for name, tags in play_tags:
+            if name.startswith(prefix):
+                return [t.strip() for t in tags.split(",") if t.strip()]
+        raise AssertionError(f"play not found: {prefix}")
+
+    assert tags_of("Plan") == ["check"]
+    assert tags_of("Preflight") == ["check"]
+    assert tags_of("Stage packages") == ["stage"]
+    assert tags_of("Confirm upgrade") == ["cutover"]
+    assert tags_of("Graceful Shutdown") == ["cutover"]
+    assert tags_of("Upgrade Vaults") == ["cutover"]
+    assert tags_of("Upgrade Frontend") == ["cutover"]
+    assert tags_of("Upgrade Credential Provider") == ["cutover"]
+    assert tags_of("Post-upgrade Verify") == ["verify"]
+    assert tags_of("Cleanup staged files") == ["cleanup"]
+
+
+def test_tag_filter_selects_phase_range():
+    """--tags check,stage selects Plan+Preflight+Stage and nothing else."""
+    r = _run(["ansible-playbook", "--list-tasks", "-i", str(INVENTORY),
+              "upgrade.yml", "--tags", "check,stage"])
+    assert r.returncode == 0, r.stderr
+    text = r.stdout
+
+    # No-downtime phases are listed ...
+    assert "Assert a bundle directory is configured" in text  # Plan
+    assert "preflight : Verify passwordless sudo" in text      # Preflight
+    assert "stage : Create staging directory" in text          # Stage
+    # ... while confirm / shutdown / upgrade / verify / cleanup are not.
+    for banned in ("Confirm before proceeding", "Stop CPM", "Stop Vault container",
+                   "Extract Vault package", "Extract CP package",
+                   "verify : Collect container state",
+                   "cleanup : Remove staged files"):
+        assert banned not in text, f"tag filter leaked into: {banned}"
 
 
 # --------------------------------------------------------------------- (i)

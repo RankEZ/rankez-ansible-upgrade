@@ -87,12 +87,18 @@
     label: "{{ item.dir }}/{{ item.rel }}"
   register: _backup_stat
 
+# One tar.gz per component dir (handles files AND directories such as conf/,
+# keeps relative paths, creates the backup dir itself). Written to
+# <install_path>/<dir>/backup-<ts>/config.tar.gz (the verify role lists these).
 - name: Back up compose/.env/config before staging
-  copy:
-    src: "{{ install_path | default('/opt') }}/{{ item.item.dir }}/{{ item.item.rel }}"
-    dest: "{{ install_path | default('/opt') }}/{{ item.item.dir }}/backup-{{ _config_backup_ts }}/{{ item.item.rel | basename }}"
-    remote_src: true
-  loop: "{{ _backup_stat.results }}"
-  loop_control:
-    label: "{{ item.item.dir }}/{{ item.item.rel }}"
-  when: item.stat.exists
+  command:
+    argv: >-
+      {{ ['sh', '-c',
+          'd="$1"; b="$2"; shift 2; mkdir -p "$d" && tar -czf "$d/config.tar.gz" -C "$b" "$@"', 'sh',
+          (install_path | default('/opt')) ~ '/' ~ item ~ '/backup-' ~ _config_backup_ts,
+          (install_path | default('/opt')) ~ '/' ~ item]
+         + (_backup_stat.results | selectattr('stat.exists') | selectattr('item.dir', 'equalto', item)
+            | map(attribute='item.rel') | list) }}
+  args:
+    creates: "{{ install_path | default('/opt') }}/{{ item }}/backup-{{ _config_backup_ts }}/config.tar.gz"
+  loop: "{{ _backup_stat.results | selectattr('stat.exists') | map(attribute='item.dir') | unique | list }}"

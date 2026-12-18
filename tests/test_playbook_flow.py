@@ -81,8 +81,9 @@ def _playbook_vars(tmp_path):
 
 
 def _hermetic_env(tmp_path):
-    # Keep detection/workspace writes inside the test's tmp dir.
-    return {"RANKEZ_UPGRADE_HOME": str(tmp_path / "ws")}
+    """Workspace-only env; manifest resolution stays offline (no network)."""
+    return {"RANKEZ_UPGRADE_HOME": str(tmp_path / "ws"),
+            "RANKEZ_MANIFEST_OFFLINE": "1"}
 
 
 # --------------------------------------------------------------------- (iii)

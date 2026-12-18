@@ -103,13 +103,52 @@ What this changes for you:
   `upgrade_from`. An unsupported direct path blocks with a clear message and the
   recommended step chain (e.g. `4.12.0 -> 5.6.0 -> 5.10.0`). Override with
   `./rankez-upgrade upgrade --force`.
-* **`doctor`** — reports the manifest path, `generated_at`, age, and latest
-  version, warning when the manifest is stale.
+* **`doctor`** — reports the manifest source actually used, `generated_at`,
+  age, and latest version, warning when the manifest is stale.
 * A version not present in the manifest still works: you are warned and may
   enter it manually — it never crashes.
 
-The manifest is updated by `git pull` (it is a tracked file in this repo). The
-scraper below is how the *maintainer* regenerates it.
+### Where the manifest comes from (resolution order)
+
+`scripts/lib/manifest.py` resolves the manifest in this order (first match
+wins):
+
+1. `RANKEZ_MANIFEST_PATH` — an explicit local file;
+2. `RANKEZ_MANIFEST_URL` — fetch a remote manifest (JSON) over HTTPS;
+3. **auto-refresh** from the canonical copy in the `onebox` repo,
+   `https://raw.githubusercontent.com/RankEZ/onebox/main/manifest/releases.json`
+   (5 s timeout, no credentials, silent fall-through on any network error);
+4. the cache `~/.rankez-upgrade/manifest-cache.json` (honours
+   `RANKEZ_UPGRADE_HOME`);
+5. the repo-committed `manifest/releases.json`.
+
+A fetched manifest is accepted only when its JSON is valid and its
+`schema_version` matches; the cache is replaced only when the fetched
+`generated_at` is at least as new as the cached/committed copy. Set
+`RANKEZ_MANIFEST_OFFLINE=1` to skip step 3 entirely (air-gapped control
+nodes, CI).
+
+Unless the committed file is actually used, a one-line stderr notice names
+the source used, and a WARNING (with the fix hint) is printed when the
+manifest is older than `--stale-days` (default 90) or a requested version is
+not found. `prep_offline_bundle.sh`, `rankez-upgrade` and the playbook Plan
+step all resolve through `manifest.py` — no separate parsing anywhere.
+
+`python3 scripts/lib/manifest.py status` prints the resolved source,
+`generated_at`, latest version, release count and age:
+
+```console
+$ python3 scripts/lib/manifest.py status
+source         : remote (https://raw.githubusercontent.com/RankEZ/onebox/main/manifest/releases.json)
+generated_at   : 2026-12-14T15:39:27Z
+latest         : 5.12.0
+releases       : 17
+age            : 3 days
+```
+
+The repo-committed copy is a working copy kept in sync with the canonical
+`onebox` manifest (the auto-refresh above closes the gap when the committed
+copy lags). The scraper below is how the *maintainer* regenerates it.
 
 ---
 

@@ -18,10 +18,11 @@ import rankez_common as rc  # noqa: E402
 
 try:
     import manifest as _manifest  # noqa: E402
-    _MANIFEST = _manifest.load()
+    _MANIFEST, _MANIFEST_INFO = _manifest.resolve()
 except Exception:
     _manifest = None
     _MANIFEST = None
+    _MANIFEST_INFO = None
 
 try:
     import bundle as _bundle  # noqa: E402
@@ -58,7 +59,8 @@ def print_manifest():
         print("         `python tools/fetch_release_manifest.py` and `git pull` to refresh.")
         return
 
-    print(f"  Path          : {_manifest.local_manifest_path()}")
+    info = _MANIFEST_INFO or {}
+    print(f"  Source        : {info.get('source', '?')} ({info.get('detail', '?')})")
     ga = _manifest.generated_at(_MANIFEST)
     print(f"  generated_at  : {ga.isoformat() if ga else '(unknown)'}")
     age = _manifest.age_days(_MANIFEST)

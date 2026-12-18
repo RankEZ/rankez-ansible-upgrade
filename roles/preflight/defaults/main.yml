@@ -1,51 +1,8 @@
 ---
 # Preflight tuning; override in the inventory ([all:vars]) or with -e.
-
-# Role-aware TCP probe map: the ports each side ACTUALLY listens on.
 #
-# The old flat list probed 443 between vaults and frontends, but 443 is
-# the PAC web UI on the FRONTEND - vaults do not listen on it, so those
-# probes were guaranteed false FAILs on a healthy system. Probe only what
-# each side really listens on:
-#
-#   frontend_to_vault: ports the VAULT service listens on, probed from
-#                      each frontend host to each vault host
-#   vault_to_frontend: ports the FRONTEND service listens on, probed from
-#                      each vault host to each frontend host
-#
-# The onebox installer firewall rules (install_onebox_online.sh /
-# install_onebox_offline.sh) open 443/1222/3389/8443 (+ CP
-# 12893/12843/8200/12863) but never reveal the vault listener port, and
-# the vault component's own install.sh ships inside the tarball - so we
-# DO NOT GUESS: both maps default to EMPTY and the probes are skipped
-# (recorded as SKIP). The onebox README documents TCP 2900 as "Vault Core
-# Communication"; once confirmed on your deployment, enable the probes
-# via group_vars, e.g.:
-#
-#   # group_vars/all.yml
-#   preflight_role_ports:
-#     frontend_to_vault: [2900]
-#
-# vault_to_frontend stays empty by default (nothing on the frontends is
-# required FROM the vaults for the upgrade).
-preflight_role_ports:
-  frontend_to_vault: []
-  vault_to_frontend: []
-
-# When false (default), a CLOSED probe is recorded as WARN, not FAIL:
-# preflight runs while the system is live and a service may legitimately
-# be down. Set true only when closed probes must be fatal.
-preflight_connectivity_strict: false
-
-# Seconds to wait for each TCP probe before reporting it as closed.
-preflight_connectivity_timeout: 5
-
-# Clock skew (seconds) between control node and target that produces a warning.
-preflight_clock_skew_warn_seconds: 30
-
-# Legacy flat port list. NO LONGER used by the preflight role (probing it
-# vault<->frontend caused the 443 false positives above); kept so older
-# inventories - and the verify role's verify_service_ports default - keep
-# resolving.
-preflight_connectivity_ports:
-  - 443
+# The vault<->frontend TCP connectivity probes and the clock-skew check
+# were removed as over-engineering: the probe ports were guessed and the
+# skew check was speculative. Preflight is read-only checks only (sudo,
+# docker/buildx/compose, install path, OS/arch match, disk, version
+# detect, baseline container snapshot).

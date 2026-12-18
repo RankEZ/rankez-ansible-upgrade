@@ -6,9 +6,9 @@
 #                                        release/component/CP match, per-host
 #                                        staging plan
 #   Preflight (targets, read-only)       tooling, OS/arch vs bundle, disk math
-#                                        from real tarball sizes, vault<->frontend
-#                                        reachability, baseline snapshot, clock
-#                                        skew; one aggregate table, all failures
+#                                        from real tarball sizes, baseline
+#                                        snapshot; one aggregate table, all
+#                                        failures
 #   Stage     (targets, no service impact) copy needed tarballs, sha256 verify
 #                                        on host, config backups
 #   Confirm   (operator)                 type target version; VM snapshot pause

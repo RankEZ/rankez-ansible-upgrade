@@ -33,8 +33,35 @@ case " $* " in
     *" -h "*|*" --help "*) 
         echo "Usage: $0 [--os rhel9|rhel10|ubuntu22|ubuntu24] [--version X.Y.Z|latest] [--with-cp]"
         echo "             [--packages-only] [--yes] [--workspace DIR] [--output-dir DIR]"
+        echo "             [--arch x86_64|aarch64] [--onebox-dir DIR]"
+        echo "       $0 --verify BUNDLE_DIR"
+        echo "             Re-hash tarballs and check bundle.json / SHA256SUMS (no creds needed)."
         exit 0 ;;
 esac
+
+# --verify <bundle-dir> mode: metadata integrity check only, no credentials.
+_args=("$@")
+VERIFY_MODE=false
+VERIFY_DIR=""
+_i=0
+while [ $_i -lt ${#_args[@]} ]; do
+    case "${_args[$_i]}" in
+        --verify)    VERIFY_MODE=true; VERIFY_DIR="${_args[$((_i + 1))]:-}" ;;
+        --verify=*)  VERIFY_MODE=true; VERIFY_DIR="${_args[$_i]#--verify=}" ;;
+    esac
+    _i=$((_i + 1))
+done
+if [ "$VERIFY_MODE" = true ]; then
+    if [ -z "$VERIFY_DIR" ]; then
+        echo "Error: --verify requires a bundle directory argument." >&2
+        exit 1
+    fi
+    if [ ! -f "${VERIFY_DIR}/bundle.json" ]; then
+        echo "Error: no bundle.json found in '${VERIFY_DIR}' (not a generated bundle?)." >&2
+        exit 1
+    fi
+    exec python3 "$SCRIPT_DIR/lib/bundle.py" verify "$VERIFY_DIR"
+fi
 
 if [ -z "$ZENDESK_EMAIL" ] || [ -z "$ZENDESK_PASSWORD" ]; then
     echo "Error: Missing Zendesk credentials." >&2
@@ -52,6 +79,8 @@ PACKAGES_ONLY=false
 YES=false
 WORKSPACE=""
 OUTPUT_DIR=""
+ARCH="x86_64"
+ONEBOX_DIR="$REPO_ROOT/../onebox"
 while [ $# -gt 0 ]; do
     case "$1" in
         --os) TARGET_OS="$2"; shift 2 ;;
@@ -62,13 +91,28 @@ while [ $# -gt 0 ]; do
         --latest) PAM_VERSION="latest"; shift ;;
         --workspace) WORKSPACE="$2"; shift 2 ;;
         --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        --arch) ARCH="$2"; shift 2 ;;
+        --onebox-dir) ONEBOX_DIR="$2"; shift 2 ;;
         -h|--help)
             echo "Usage: $0 [--os rhel9|rhel10|ubuntu22|ubuntu24] [--version X.Y.Z|latest] [--with-cp]"
             echo "             [--packages-only] [--yes] [--workspace DIR] [--output-dir DIR]"
+            echo "             [--arch x86_64|aarch64] [--onebox-dir DIR]"
+            echo "       $0 --verify BUNDLE_DIR"
+            echo "             Re-hash tarballs and check bundle.json / SHA256SUMS (no creds needed)."
             exit 0 ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
+
+case "$ARCH" in
+    x86_64|aarch64) ;;
+    *) echo "Error: invalid --arch '$ARCH' (expected x86_64|aarch64). Exiting." >&2; exit 1 ;;
+esac
+# Docker/Apt architecture name for the selected target arch.
+case "$ARCH" in
+    x86_64) DEB_ARCH="amd64" ;;
+    aarch64) DEB_ARCH="arm64" ;;
+esac
 
 if [ -n "$WORKSPACE" ]; then
     export RANKEZ_UPGRADE_HOME="$WORKSPACE"
@@ -138,6 +182,13 @@ else
     BUNDLE_ROOT="$WS/bundles"
 fi
 BUNDLE_DIR="$BUNDLE_ROOT/onebox-offline-${TARGET_OS}-v${PAM_VERSION}"
+# Normalise to a single absolute path. (Historically the docker mounts below
+# used "$(pwd)/${BUNDLE_DIR}" while BUNDLE_DIR was already absolute, which
+# created a stray "Users/..." tree inside the repo when run from elsewhere.)
+case "$BUNDLE_DIR" in
+    /*) ;;
+    *) BUNDLE_DIR="$PWD/$BUNDLE_DIR" ;;
+esac
 mkdir -p "${BUNDLE_DIR}/packages"
 [ "$PACKAGES_ONLY" = true ] || mkdir -p "${BUNDLE_DIR}/system_deps"
 
@@ -146,6 +197,7 @@ echo "[+] Target OS      : $TARGET_OS"
 echo "[+] PAM Version    : $PAM_VERSION"
 echo "[+] Include CP     : $INSTALL_CP"
 echo "[+] Packages only  : $PACKAGES_ONLY"
+echo "[+] Arch           : $ARCH"
 echo "[+] Output Directory: $BUNDLE_DIR"
 echo "------------------------------------------------------------------"
 
@@ -218,20 +270,20 @@ if [ "$OS_FAMILY" = "ubuntu" ]; then
         curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg --yes
         sudo chmod a+r /etc/apt/keyrings/docker.gpg
         . /etc/os-release
-        echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu ${CODENAME} stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+        echo "deb [arch=${DEB_ARCH} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu ${CODENAME} stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
         sudo apt-get update
         sudo apt-get install --download-only -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin telnet ufw wget tar curl ca-certificates gnupg
-        cp -r /var/cache/apt/archives/*.deb "$(pwd)/${BUNDLE_DIR}/system_deps/"
-        sudo chown -R $USER:$USER "$(pwd)/${BUNDLE_DIR}/system_deps/"
+        cp -r /var/cache/apt/archives/*.deb "${BUNDLE_DIR}/system_deps/"
+        sudo chown -R $USER:$USER "${BUNDLE_DIR}/system_deps/"
     elif command -v docker &> /dev/null; then
         echo " -> Running via Docker container..."
-        docker run --rm -v "$(pwd)/${BUNDLE_DIR}/system_deps:/dist" $DOCKER_IMG bash -c "
+        docker run --rm --platform "linux/${ARCH}" -v "${BUNDLE_DIR}/system_deps:/dist" $DOCKER_IMG bash -c "
             apt-get update && \
             apt-get install -y ca-certificates curl gnupg && \
             install -m 0755 -d /etc/apt/keyrings && \
             curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg && \
             . /etc/os-release && \
-            echo \"deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu ${CODENAME} stable\" > /etc/apt/sources.list.d/docker.list && \
+            echo \"deb [arch=${DEB_ARCH} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu ${CODENAME} stable\" > /etc/apt/sources.list.d/docker.list && \
             apt-get update && \
             cd /dist && \
             apt-get install --download-only -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin telnet ufw wget tar curl ca-certificates gnupg && \
@@ -242,7 +294,7 @@ if [ "$OS_FAMILY" = "ubuntu" ]; then
     fi
 elif [ "$OS_FAMILY" = "rhel" ]; then
     if command -v docker &> /dev/null; then
-        docker run --rm -v "$(pwd)/${BUNDLE_DIR}/system_deps:/dist" $DOCKER_IMG bash -c "
+        docker run --rm --platform "linux/${ARCH}" -v "${BUNDLE_DIR}/system_deps:/dist" $DOCKER_IMG bash -c "
             dnf install -y dnf-plugins-core && \
             dnf config-manager --add-repo=https://download.docker.com/linux/centos/docker-ce.repo && \
             sed -i 's/\$releasever/'${RELEASEVER}'/g' /etc/yum.repos.d/docker-ce.repo && \
@@ -255,173 +307,64 @@ elif [ "$OS_FAMILY" = "rhel" ]; then
 fi
 fi  # end of PACKAGES_ONLY guard
 
-# 6. Embed Offline Installer Script into Bundle
-cat << 'EOF' > "${BUNDLE_DIR}/install_onebox_offline.sh"
-#!/bin/bash
-# install_onebox_offline.sh
-# Multi-OS Offline Installer (Target Machine)
-
-set -e
-
-echo "=================================================================="
-echo "          RankEZ Onebox Offline Target Installer                  "
-echo "=================================================================="
-
-# 1. OS Detection
-if [ -f /etc/os-release ]; then
-    . /etc/os-release
-    case "$ID" in
-        ubuntu|debian) OS_FAMILY="debian"; FIREWALL_TOOL="ufw" ;;
-        rhel|ol|centos|rocky|almalinux) OS_FAMILY="rhel"; FIREWALL_TOOL="firewall-cmd" ;;
-        *) echo "Unsupported OS: $ID" && exit 1 ;;
-    esac
+# 6. Ship the maintained offline installer from the onebox repo (repo B).
+#    Previously an embedded heredoc copy of install_onebox_offline.sh was
+#    written into the bundle; that copy drifted from the maintained installer
+#    (no INSTALL_PATH, different SELinux handling, ...). Now we copy the real
+#    file from the sibling checkout, or fall back to a pinned raw GitHub URL
+#    when the checkout is not available.
+INSTALLER_SOURCE=""
+PINNED_ONEBOX_SHA="31b3e17706e4c9c757ec97ddac9113ba03d779ea"
+ONEBOX_INSTALLER="${ONEBOX_DIR}/install_onebox_offline.sh"
+if [ -f "$ONEBOX_INSTALLER" ]; then
+    cp "$ONEBOX_INSTALLER" "${BUNDLE_DIR}/install_onebox_offline.sh"
+    ONEBOX_SHA="$(git -C "$ONEBOX_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    INSTALLER_SOURCE="onebox@${ONEBOX_SHA}"
+    echo "[+] Installer copied from ${ONEBOX_DIR} (${INSTALLER_SOURCE})"
 else
-    echo "Error: /etc/os-release not found." && exit 1
-fi
-
-# 2. Check & Disable SELinux
-echo "[+] Checking SELinux Status..."
-if command -v getenforce &>/dev/null; then
-    SELINUX_STATUS=$(getenforce)
-    echo " -> Current SELinux Status: $SELINUX_STATUS"
-    if [ "$SELINUX_STATUS" = "Enforcing" ]; then
-        echo " -> Disabling SELinux (setting to Permissive)..."
-        sudo setenforce 0 2>/dev/null || true
-        if [ -f /etc/selinux/config ]; then
-            sudo sed -i 's/^SELINUX=enforcing$/SELINUX=permissive/' /etc/selinux/config 2>/dev/null || true
-        fi
+    RAW_URL="https://raw.githubusercontent.com/RankEZ/onebox/${PINNED_ONEBOX_SHA}/install_onebox_offline.sh"
+    echo "[+] No onebox checkout at ${ONEBOX_DIR}; downloading pinned installer..."
+    if ! curl -fsSL "$RAW_URL" -o "${BUNDLE_DIR}/install_onebox_offline.sh"; then
+        echo "Error: could not obtain install_onebox_offline.sh." >&2
+        echo "  Tried local onebox repo at ${ONEBOX_DIR} (not found), then:" >&2
+        echo "    ${RAW_URL}" >&2
+        echo "  Fix: pass --onebox-dir DIR, or clone https://github.com/RankEZ/onebox" >&2
+        echo "  as a sibling of this repository." >&2
+        exit 1
     fi
-else
-    echo " -> SELinux is not installed/active."
+    INSTALLER_SOURCE="onebox@${PINNED_ONEBOX_SHA}(raw)"
+    echo "[+] Installer downloaded (${INSTALLER_SOURCE})"
 fi
+chmod +x "${BUNDLE_DIR}/install_onebox_offline.sh"
 
-# 3. Check and Install Local System Packages & Docker
-echo "[+] Checking for required system packages..."
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-REQUIRED_TOOLS=("curl" "tar" "telnet" "docker" "$FIREWALL_TOOL")
-MISSING_PKGS=()
-
-for tool in "${REQUIRED_TOOLS[@]}"; do
-    if ! command -v "$tool" &> /dev/null; then
-        MISSING_PKGS+=("$tool")
-    fi
-done
-
-if [ ${#MISSING_PKGS[@]} -gt 0 ]; then
-    echo " -> Missing tools: ${MISSING_PKGS[*]}. Installing from offline bundle..."
-    if [ "$OS_FAMILY" = "debian" ]; then
-        sudo dpkg -i --force-depends "${SCRIPT_DIR}"/system_deps/*.deb || true
-        sudo apt-get install -f -y 2>/dev/null || true
-    elif [ "$OS_FAMILY" = "rhel" ]; then
-        sudo dnf localinstall -y "${SCRIPT_DIR}"/system_deps/*.rpm || sudo rpm -Uvh --replacepkgs "${SCRIPT_DIR}"/system_deps/*.rpm
-    fi
-else
-    echo " -> All required tools are already installed. Skipping package installation."
+# 6b. Write the machine-readable bundle contract (scripts/lib/bundle.py):
+#     <bundle>/bundle.json + <bundle>/packages/SHA256SUMS. Component versions
+#     come from the release manifest (resolved above via scripts/lib/manifest.py).
+BUNDLE_PY="$SCRIPT_DIR/lib/bundle.py"
+TOOL_SHA="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+WRITE_ARGS=(
+    write "$BUNDLE_DIR"
+    --release-version "$PAM_VERSION"
+    --target-os "$TARGET_OS"
+    --os-family "$OS_FAMILY"
+    --arch "$ARCH"
+    --tool "rankez-ansible-upgrade@${TOOL_SHA}"
+    --installer-source "$INSTALLER_SOURCE"
+    --component "vault=${VAULT_VERSION}"
+    --component "pac=${PAC_VERSION}"
+    --component "psm=${PSM_VERSION}"
+    --component "cpm=${CPM_VERSION}"
+)
+if [ "$INSTALL_CP" = "true" ]; then
+    WRITE_ARGS+=(--include-cp --component "cp=${CP_VERSION}")
 fi
-
-systemctl start docker
-systemctl enable docker
-
-# 4. Detect PAM Version from Local Tarballs
-PAM_VAULT_FILE=$(ls "${SCRIPT_DIR}"/packages/pam-vault-*.tar.gz 2>/dev/null | head -n 1)
-if [ -z "$PAM_VAULT_FILE" ]; then
-    echo "Error: No pam-vault tarball found in ./packages/"
+if [ "$PACKAGES_ONLY" = "true" ]; then
+    WRITE_ARGS+=(--packages-only)
+fi
+if ! python3 "$BUNDLE_PY" "${WRITE_ARGS[@]}"; then
+    echo "Error: failed to write bundle.json / SHA256SUMS (see message above)." >&2
     exit 1
 fi
-PAM_VERSION=$(basename "$PAM_VAULT_FILE" | sed -E 's/pam-vault-(.*)\.tar\.gz/\1/')
-
-# 5. Prompts for Network / Admin Credentials
-DEFAULT_IP=$(ip -4 addr show eth0 2>/dev/null | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | head -n 1)
-[ -z "$DEFAULT_IP" ] && DEFAULT_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
-[ -z "$DEFAULT_IP" ] && DEFAULT_IP="192.168.0.100"
-
-if [ -t 0 ]; then
-    read -p "Enter IP Address [$DEFAULT_IP]: " USER_IP
-    export address=${USER_IP:-$DEFAULT_IP}
-else
-    export address="$DEFAULT_IP"
-fi
-
-if [ -z "$PAM_REGISTER_PASSWORD" ]; then
-    while true; do
-        read -s -p "Enter password for PAM admin: " PAM_REGISTER_PASSWORD && echo
-        read -s -p "Confirm password: " PAM_REGISTER_PASSWORD_CONFIRM && echo
-        [ "$PAM_REGISTER_PASSWORD" = "$PAM_REGISTER_PASSWORD_CONFIRM" ] && [ -n "$PAM_REGISTER_PASSWORD" ] && break
-        echo "Passwords do not match or empty. Try again."
-    done
-fi
-export PAM_REGISTER_PASSWORD
-export VAULT_IP=$address; export PAC_IP=$address; export PSM_IP=$address; export PAM_REGISTER_USERNAME=admin
-
-# 6. Extract Packages
-echo "[+] Extracting PAM packages..."
-EXTRACT_HOME="/root/packages/$PAM_VERSION"
-mkdir -p "$EXTRACT_HOME"
-for file in "${SCRIPT_DIR}"/packages/pam-*.tar.gz; do
-    tar -xvf "$file" -C "$EXTRACT_HOME"
-done
-
-# 7. Execute PAM Service Installers
-echo "[+] Installing Vault..."
-cd "$EXTRACT_HOME/pam-vault-$PAM_VERSION" && bash ./install.sh && sleep 180
-
-echo "[+] Installing PAC..."
-cd "$EXTRACT_HOME/pam-pac-$PAM_VERSION"
-sed -i "s/^VAULT_LISTEN_IP=.*$/VAULT_LISTEN_IP=${VAULT_IP}/g" register.conf
-bash ./install.sh && sleep 30
-
-echo "[+] Installing PSM..."
-cd "$EXTRACT_HOME/pam-psm-$PAM_VERSION"
-sed -i "s/^CONNECT_PSM_ADDRESS=.*$/CONNECT_PSM_ADDRESS=${PSM_IP}/g" install.conf
-sed -i "s/^VAULT_LISTEN_IP=.*$/VAULT_LISTEN_IP=${VAULT_IP}/g" register.conf
-bash ./install.sh && sleep 30
-
-echo "[+] Installing CPM..."
-cd "$EXTRACT_HOME/pam-cpm-$PAM_VERSION"
-sed -i "s/^VAULT_LISTEN_IP=.*$/VAULT_LISTEN_IP=${VAULT_IP}/g" register.conf
-bash ./install.sh && sleep 30
-
-if [ -d "$EXTRACT_HOME/pam-cp-$PAM_VERSION" ]; then
-    echo "[+] Installing Credential Provider (CP)..."
-    cd "$EXTRACT_HOME/pam-cp-$PAM_VERSION"
-    [ -f "register.conf" ] && sed -i "s/^VAULT_LISTEN_IP=.*$/VAULT_LISTEN_IP=${VAULT_IP}/g" register.conf
-    bash ./install.sh && sleep 30
-fi
-
-# 8. Configure & Verify Firewall
-echo "[+] Configuring Firewall ($FIREWALL_TOOL)..."
-if [ "$OS_FAMILY" = "debian" ]; then
-    echo " -> Current UFW status:"
-    sudo ufw status verbose || true
-    
-    echo " -> Updating UFW rules..."
-    sudo ufw allow 22/tcp; sudo ufw allow 443/tcp; sudo ufw allow 1222/tcp; sudo ufw allow 3389/tcp; sudo ufw allow 8443/tcp
-    [ -d "$EXTRACT_HOME/pam-cp-$PAM_VERSION" ] && sudo ufw allow 12893/tcp && sudo ufw allow 12843/tcp && sudo ufw allow 8200/tcp && sudo ufw allow 12863/tcp
-    sudo ufw --force enable && sudo ufw reload
-    
-    echo " -> Verified UFW status:"
-    sudo ufw status verbose
-elif [ "$OS_FAMILY" = "rhel" ]; then
-    sudo systemctl start firewalld && sudo systemctl enable firewalld
-    echo " -> Current Firewalld status:"
-    sudo firewall-cmd --state || true
-    
-    echo " -> Updating Firewalld rules..."
-    sudo firewall-cmd --permanent --add-port=443/tcp --add-port=1222/tcp --add-port=3389/tcp --add-port=8443/tcp
-    [ -d "$EXTRACT_HOME/pam-cp-$PAM_VERSION" ] && sudo firewall-cmd --permanent --add-port=12893/tcp --add-port=12843/tcp --add-port=8200/tcp --add-port=12863/tcp
-    sudo firewall-cmd --reload
-    
-    echo " -> Verified Firewalld open ports:"
-    sudo firewall-cmd --list-ports
-fi
-
-echo "=================================================="
-echo " Offline Installation Completed Successfully!"
-echo "=================================================="
-EOF
-
-chmod +x "${BUNDLE_DIR}/install_onebox_offline.sh"
 
 # 7. Write manifest + state, and optionally create the final archive
 PACKAGES_ABS="$(cd "${BUNDLE_DIR}/packages" && pwd)"

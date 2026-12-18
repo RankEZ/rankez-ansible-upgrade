@@ -1,96 +1,413 @@
 ---
-# Read-only checks are tagged `check` so both `check.yml` (pre-upgrade check,
-# no changes) and the full `upgrade.yml` preflight (which also pauses for
-# snapshots) share one source of truth.
+# Phase 1 PREFLIGHT - read-only checks, collected (never first-fail-abort).
+#
+# Every check task registers its result with failed_when: false and is
+# recorded into `_preflight_checks` as {name, status: PASS|WARN|FAIL,
+# detail}. At the end:
+#   - ONE summary table for ALL hosts is printed on the control node,
+#   - a final task aborts the play listing EVERY failure (any_errors_fatal
+#     on the play stops the whole run before stage/shutdown can proceed).
+#
+# The old dr-manager stop + VM-snapshot pause are GONE from here: they were
+# an outage step hiding in "preflight". dr-manager stop now lives in the
+# shutdown role; the snapshot pause lives in the confirm play.
 
+# --------------------------------------------------------------- tooling
 - name: Verify passwordless sudo (become)
   command: whoami
-  become: yes
-  changed_when: false
-  tags: [check]
-
-- name: Check Docker version
-  command: docker --version
-  register: docker_version_output
+  register: chk_sudo
   changed_when: false
   failed_when: false
   tags: [check]
 
-- name: Parse Docker version
+- name: Record sudo check
   set_fact:
-    docker_version: "{{ docker_version_output.stdout | default('') | regex_search('[0-9]+') | default('0', true) }}"
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'passwordless sudo',
+         'status': 'PASS' if (chk_sudo.rc | default(1)) == 0 else 'FAIL',
+         'detail': 'become works' if (chk_sudo.rc | default(1)) == 0
+                   else 'whoami via sudo failed: ' ~ (chk_sudo.msg | default('unknown error') | string)}] }}"
   tags: [check]
 
-- name: Fail if Docker version is less than 26
-  fail:
-    msg: "Docker version is {{ docker_version }}, which is less than 26. Please upgrade Docker first."
-  when: docker_version | int < 26
+- name: Check Docker version
+  command: docker --version
+  register: chk_docker_ver
+  changed_when: false
+  failed_when: false
+  tags: [check]
+
+- name: Parse Docker major version
+  set_fact:
+    _docker_major: "{{ (chk_docker_ver.stdout | default('') | regex_search('[0-9]+') | default('0', true)) | int }}"
+  tags: [check]
+
+- name: Record docker version check
+  set_fact:
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'docker >= 26',
+         'status': 'PASS' if (_docker_major | int) >= 26 else 'FAIL',
+         'detail': (chk_docker_ver.stdout | default('')) if (_docker_major | int) >= 26
+                   else 'Docker major ' ~ (_docker_major | string) ~ ' < 26; upgrade Docker first'}] }}"
   tags: [check]
 
 - name: Check Docker Buildx availability
   command: docker buildx version
-  register: docker_buildx_output
+  register: chk_buildx
   changed_when: false
   failed_when: false
   when: inventory_hostname in groups.get('vaults', []) or inventory_hostname in groups.get('frontend', [])
   tags: [check]
 
-- name: Fail if Docker Buildx is unavailable
-  fail:
-    msg: "Docker Buildx is required for RankEZ upgrades but 'docker buildx version' failed. Install the Docker Buildx plugin before continuing."
-  when:
-    - inventory_hostname in groups.get('vaults', []) or inventory_hostname in groups.get('frontend', [])
-    - docker_buildx_output.rc != 0
+- name: Record buildx check
+  set_fact:
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'docker buildx',
+         'status': 'SKIP' if (chk_buildx.skipped | default(false))
+                   else ('PASS' if (chk_buildx.rc | default(1)) == 0 else 'FAIL'),
+         'detail': 'not required for this host group' if (chk_buildx.skipped | default(false))
+                   else ('buildx available' if (chk_buildx.rc | default(1)) == 0
+                         else (chk_buildx.msg | default('docker buildx failed') | string))}] }}"
   tags: [check]
 
 - name: Check Docker Compose availability
   command: docker compose version
-  register: docker_compose_output
+  register: chk_compose
   changed_when: false
   failed_when: false
   tags: [check]
 
-- name: Fail if Docker Compose is unavailable
-  fail:
-    msg: "Docker Compose plugin is required by the upgrade automation but 'docker compose version' failed. Install the Docker Compose plugin before continuing."
-  when: docker_compose_output.rc != 0
+- name: Record compose check
+  set_fact:
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'docker compose',
+         'status': 'PASS' if (chk_compose.rc | default(1)) == 0 else 'FAIL',
+         'detail': (chk_compose.stdout | default('')) if (chk_compose.rc | default(1)) == 0
+                   else 'Docker Compose plugin required but unavailable: '
+                        ~ (chk_compose.msg | default('') | string)}] }}"
   tags: [check]
 
 - name: Check install path exists
   stat:
     path: "{{ install_path | default('/opt') }}"
-  register: install_path_stat
+  register: chk_install_path
   tags: [check]
 
-- name: Fail if install path is missing or has no install
-  fail:
-    msg: "Install path {{ install_path | default('/opt') }} does not exist or is not a directory. Pass --install-path to point at the existing RankEZ install base."
-  when: not install_path_stat.stat.exists or not install_path_stat.stat.isdir
+- name: Record install path check
+  set_fact:
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'install path',
+         'status': 'PASS' if (chk_install_path.stat.exists and chk_install_path.stat.isdir) else 'FAIL',
+         'detail': (install_path | default('/opt')) ~ ' exists'
+                   if (chk_install_path.stat.exists and chk_install_path.stat.isdir)
+                   else (install_path | default('/opt')) ~ ' missing - pass --install-path at the existing install base'}] }}"
   tags: [check]
 
-- name: Check disk space in remote_tmp_dir parent
-  shell: "df -Pk $(dirname {{ remote_tmp_dir | default('/tmp/rankez_upgrade') }}) | awk 'NR==2 {print $4}'"
-  register: remote_disk_free
+# ------------------------------------------------------ bundle vs target
+- name: Read target OS release
+  shell: |
+    . /etc/os-release 2>/dev/null || true
+    echo "ID=${ID:-unknown}"
+    echo "VERSION_ID=${VERSION_ID:-unknown}"
+  register: chk_osrelease
   changed_when: false
+  failed_when: false
   tags: [check]
 
-- name: Warn if disk space may be low (need >= 2x package size)
-  fail:
-    msg: "Low disk space on {{ inventory_hostname }}: {{ remote_disk_free.stdout }} KB free. Free space before continuing."
-  when: (remote_disk_free.stdout | int) < 10485760
+- name: Parse OS release
+  set_fact:
+    _osrelease: >-
+      {%- set out = {} -%}
+      {%- for line in (chk_osrelease.stdout_lines | default([])) -%}
+        {%- set kv = line.split('=', 1) -%}
+        {%- if kv | length == 2 -%}
+          {%- set _ = out.update({kv[0]: kv[1]}) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
   tags: [check]
 
-- name: Check if dr-manager is running
-  command: docker ps -q --filter "name=dr-manager"
-  register: dr_manager_status
+- name: Parse bundle target OS into family + major
+  set_fact:
+    _bundle_os_family: "{{ (_bundle_meta.target_os | default('') | regex_search('^[a-zA-Z]+') | default('', true)) }}"
+    _bundle_os_major: "{{ (_bundle_meta.target_os | default('') | regex_search('[0-9]+') | default('', true)) }}"
+    _bundle_arch: "{{ _bundle_meta.system_deps.arch | default('', true) }}"
+  tags: [check]
+
+- name: Read target CPU architecture
+  command: uname -m
+  register: chk_arch
   changed_when: false
+  failed_when: false
+  tags: [check]
 
-- name: Stop dr-manager for VM snapshots
-  command: docker stop dr-manager
-  when: dr_manager_status.stdout != ""
-  ignore_errors: true
+- name: Record OS match check
+  set_fact:
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'OS matches bundle (' ~ (_bundle_meta.target_os | default('?')) ~ ')',
+         'status': 'FAIL' if ((_bundle_os_family | length) == 0
+                              or (_osrelease.ID | default('unknown')) != _bundle_os_family
+                              or not ((_osrelease.VERSION_ID | default('')) | string).startswith(_bundle_os_major))
+                   else 'PASS',
+         'detail': 'target ' ~ (_osrelease.ID | default('unknown')) ~ ' ' ~ (_osrelease.VERSION_ID | default('?'))
+                   ~ ' vs bundle target_os ' ~ (_bundle_meta.target_os | default('?'))
+                   ~ ' (family ' ~ _bundle_os_family ~ ', major ' ~ _bundle_os_major ~ ')'}] }}"
+  tags: [check]
 
-- name: Pause for VM snapshot
-  pause:
-    prompt: "dr-manager has been stopped. Please take a VM snapshot now. Press Enter to continue..."
-  when: dr_manager_status.stdout != ""
+- name: Record arch match check
+  set_fact:
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'arch matches bundle',
+         'status': 'PASS' if ((_bundle_arch | length) == 0
+                              or (chk_arch.stdout | default('') | trim) == _bundle_arch)
+                   else 'FAIL',
+         'detail': 'target ' ~ (chk_arch.stdout | default('unknown') | trim)
+                   ~ ' vs bundle system_deps.arch ' ~ (_bundle_arch | default('(not recorded)', true))}] }}"
+  tags: [check]
+
+# ------------------------------------------------------------------ disk
+- name: Compute disk need from bundle tarball sizes
+  set_fact:
+    _disk_need_bytes: "{{ (_stage_bytes | default(0)) | int }}"
+  tags: [check]
+
+- name: Measure free space (KB) on the staging filesystem
+  shell: >-
+    df -Pk "{{ (remote_tmp_dir | default('/tmp/rankez_upgrade')) | dirname }}"
+    | awk 'NR==2 {print $4}'
+  register: chk_free_tmp
+  changed_when: false
+  failed_when: false
+  tags: [check]
+
+- name: Get Docker root dir
+  command: docker info -f {% raw %}{{.DockerRootDir}}{% endraw %}
+  register: chk_docker_rootdir
+  changed_when: false
+  failed_when: false
+  tags: [check]
+
+- name: Measure free space (KB) on the Docker filesystem
+  shell: >-
+    df -Pk "{{ chk_docker_rootdir.stdout | default('/var/lib/docker') }}"
+    | awk 'NR==2 {print $4}'
+  register: chk_free_docker
+  changed_when: false
+  failed_when: false
+  when: (chk_docker_rootdir.rc | default(1)) == 0
+  tags: [check]
+
+- name: Measure free space (KB) on the install filesystem
+  shell: >-
+    df -Pk "{{ install_path | default('/opt') }}"
+    | awk 'NR==2 {print $4}'
+  register: chk_free_install
+  changed_when: false
+  failed_when: false
+  tags: [check]
+
+- name: Compute disk numbers (GB)
+  set_fact:
+    _disk:
+      tmp:
+        path: "{{ (remote_tmp_dir | default('/tmp/rankez_upgrade')) | dirname }}"
+        need_gb: "{{ ((_disk_need_bytes | int) * 1.2 / 1073741824) | round(2) }}"
+        free_gb: "{{ ((chk_free_tmp.stdout | default('') | int) / 1048576) | round(2)
+                     if (chk_free_tmp.rc | default(1)) == 0 else -1 }}"
+      docker:
+        path: "{{ chk_docker_rootdir.stdout | default('/var/lib/docker') }}"
+        need_gb: "{{ ((_disk_need_bytes | int) * 3 / 1073741824) | round(2) }}"
+        free_gb: "{{ ((chk_free_docker.stdout | default('') | int) / 1048576) | round(2)
+                     if ((chk_free_docker.rc | default(1)) == 0
+                         and (chk_docker_rootdir.rc | default(1)) == 0) else -1 }}"
+      install:
+        path: "{{ install_path | default('/opt') }}"
+        need_gb: "{{ ((_disk_need_bytes | int) * 1 / 1073741824) | round(2) }}"
+        free_gb: "{{ ((chk_free_install.stdout | default('') | int) / 1048576) | round(2)
+                     if (chk_free_install.rc | default(1)) == 0 else -1 }}"
+  tags: [check]
+
+- name: Record staging-filesystem disk check
+  set_fact:
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'disk: staging filesystem (' ~ _disk.tmp.path ~ ')',
+         'status': 'FAIL' if ((_disk.tmp.free_gb | float) < 0
+                              or (_disk.tmp.free_gb | float) < (_disk.tmp.need_gb | float))
+                   else 'PASS',
+         'detail': 'need >= ' ~ (_disk.tmp.need_gb | string) ~ ' GB free (1.2x staged bytes), found '
+                   ~ (_disk.tmp.free_gb | string) ~ ' GB'
+                   if (_disk.tmp.free_gb | float) >= 0
+                   else 'could not measure free space (df failed)'}] }}"
+  tags: [check]
+
+- name: Record Docker-filesystem disk check
+  set_fact:
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'disk: docker filesystem (' ~ _disk.docker.path ~ ')',
+         'status': 'WARN' if (chk_docker_rootdir.rc | default(1)) != 0
+                   else ('FAIL' if ((_disk.docker.free_gb | float) < 0
+                                    or (_disk.docker.free_gb | float) < (_disk.docker.need_gb | float))
+                         else 'PASS'),
+         'detail': 'docker info unavailable (daemon down?); cannot measure Docker filesystem'
+                   if (chk_docker_rootdir.rc | default(1)) != 0
+                   else ('need >= ' ~ (_disk.docker.need_gb | string) ~ ' GB free (3x staged bytes), found '
+                         ~ (_disk.docker.free_gb | string) ~ ' GB'
+                         if (_disk.docker.free_gb | float) >= 0
+                         else 'could not measure free space (df failed)')}] }}"
+  tags: [check]
+
+- name: Record install-filesystem disk check
+  set_fact:
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'disk: install filesystem (' ~ _disk.install.path ~ ')',
+         'status': 'FAIL' if ((_disk.install.free_gb | float) < 0
+                              or (_disk.install.free_gb | float) < (_disk.install.need_gb | float))
+                   else 'PASS',
+         'detail': 'need >= ' ~ (_disk.install.need_gb | string) ~ ' GB free (1x staged bytes), found '
+                   ~ (_disk.install.free_gb | string) ~ ' GB'
+                   if (_disk.install.free_gb | float) >= 0
+                   else 'could not measure free space (df failed)'}] }}"
+  tags: [check]
+
+# ----------------------------------------------------------- connectivity
+- name: Build vault <-> frontend probe list
+  set_fact:
+    _conn_probes: >-
+      {%- set probes = [] -%}
+      {%- for v in groups.get('vaults', []) -%}
+        {%- for f in groups.get('frontend', []) -%}
+          {%- for p in preflight_connectivity_ports -%}
+            {%- set _ = probes.append({'src': v, 'dst': f, 'port': p}) -%}
+          {%- endfor -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {%- for f in groups.get('frontend', []) -%}
+        {%- for v in groups.get('vaults', []) -%}
+          {%- for p in preflight_connectivity_ports -%}
+            {%- set _ = probes.append({'src': f, 'dst': v, 'port': p}) -%}
+          {%- endfor -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ probes }}
+  tags: [check]
+
+- name: Probe vault <-> frontend TCP reachability
+  # bash /dev/tcp + timeout: unambiguous OPEN/CLOSED signal (failed_when
+  # suppresses the task-level 'failed' flag, so we must not rely on it).
+  shell: |
+    if timeout {{ preflight_connectivity_timeout | int }} \
+       bash -c '</dev/tcp/{{ hostvars[item.dst].ansible_host | default(item.dst) }}/{{ item.port }}' 2>/dev/null; then
+      echo OPEN
+    else
+      echo CLOSED
+    fi
+  args:
+    executable: /bin/bash
+  loop: "{{ _conn_probes }}"
+  loop_control:
+    label: "{{ item.src }} -> {{ item.dst }}:{{ item.port }}"
+  register: chk_conn
+  changed_when: false
+  failed_when: false
+  when: _conn_probes | length > 0
+  tags: [check]
+
+- name: Record connectivity probes
+  set_fact:
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'tcp ' ~ item.item.src ~ ' -> ' ~ item.item.dst ~ ':' ~ item.item.port,
+         'status': 'PASS' if (item.stdout | default('') | trim) == 'OPEN' else 'FAIL',
+         'detail': 'port reachable' if (item.stdout | default('') | trim) == 'OPEN'
+                   else 'port CLOSED or unreachable within '
+                        ~ (preflight_connectivity_timeout | string) ~ 's'}] }}"
+  loop: "{{ chk_conn.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.src }} -> {{ item.item.dst }}:{{ item.item.port }}"
+  tags: [check]
+
+# ---------------------------------------------------- baseline + clock skew
+- name: Snapshot baseline container state
+  command: docker ps --format {% raw %}{{.Names}}\t{{.Image}}\t{{.Status}}{% endraw %}
+  register: chk_baseline
+  changed_when: false
+  failed_when: false
+  tags: [check]
+
+- name: Save baseline snapshot for post-upgrade comparison
+  set_fact:
+    _docker_baseline: "{{ chk_baseline.stdout_lines | default([]) }}"
+  tags: [check]
+
+- name: Record baseline check
+  set_fact:
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'baseline docker ps',
+         'status': 'PASS' if (chk_baseline.rc | default(1)) == 0 else 'WARN',
+         'detail': ((chk_baseline.stdout_lines | default([]) | length) ~ ' containers recorded')
+                   if (chk_baseline.rc | default(1)) == 0
+                   else 'docker ps failed: ' ~ (chk_baseline.msg | default('') | string)}] }}"
+  tags: [check]
+
+- name: Read target clock
+  command: date +%s
+  register: chk_clock
+  changed_when: false
+  failed_when: false
+  tags: [check]
+
+- name: Compute clock skew vs control node
+  set_fact:
+    _clock_skew_seconds: "{{ (chk_clock.stdout | default('0') | int)
+                             - (lookup('pipe', 'date +%s') | int) }}"
+  tags: [check]
+
+- name: Record clock skew check
+  set_fact:
+    _preflight_checks: "{{ (_preflight_checks | default([])) + [
+        {'name': 'clock skew',
+         'status': 'WARN' if ((_clock_skew_seconds | int | abs) > (preflight_clock_skew_warn_seconds | int))
+                   else 'PASS',
+         'detail': 'skew ' ~ (_clock_skew_seconds | string) ~ ' s vs control node (warn threshold '
+                   ~ (preflight_clock_skew_warn_seconds | string) ~ ' s)'}] }}"
+  tags: [check]
+
+# Imported read-only version detection (writes control-node workspace state
+# only; keeps ./rankez-upgrade's current_version flow working).
+- name: Import version detection
+  import_tasks: detect_version.yml
+  tags: [check]
+
+# ------------------------------------------------------------- aggregation
+- name: Collect cross-host results
+  set_fact:
+    _all_checks: >-
+      {%- set rows = [] -%}
+      {%- for h in ansible_play_hosts -%}
+        {%- for c in (hostvars[h].get('_preflight_checks') | default([])) -%}
+          {%- set _ = rows.append({'host': h, 'check': c.name,
+                                   'status': c.status, 'detail': c.detail}) -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ rows }}
+  tags: [check]
+
+- name: Print preflight summary table
+  debug:
+    msg: |-
+      {% for r in _all_checks %}
+      {{ '%-16s  %-52s  %-4s  %s' | format(r.host, r.check, r.status, r.detail) }}
+      {% endfor %}
+  run_once: true
+  delegate_to: localhost
+  tags: [check]
+
+- name: Abort if any preflight check failed
+  fail:
+    msg: |-
+      PREFLIGHT FAILED - aborting before any change is made to the targets.
+      {{ (_all_checks | selectattr('status', 'equalto', 'FAIL') | list | length) }} failure(s):
+      {% for r in _all_checks if r.status == 'FAIL' %}
+        [{{ r.host }}] {{ r.check }}: {{ r.detail }}
+      {% endfor %}
+      Fix the issues above and re-run './rankez-upgrade check'.
+  when: _all_checks | selectattr('status', 'equalto', 'FAIL') | list | length > 0
+  tags: [check]

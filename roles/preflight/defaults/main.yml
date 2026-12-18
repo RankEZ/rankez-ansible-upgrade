@@ -1,0 +1,13 @@
+---
+# Preflight tuning; override in the inventory ([all:vars]) or with -e.
+
+# TCP ports probed for vault <-> frontend reachability. Extend when the
+# deployment listens on more ports (e.g. preflight_connectivity_ports=[443,8443]).
+preflight_connectivity_ports:
+  - 443
+
+# Seconds to wait for each TCP probe before reporting it as failed.
+preflight_connectivity_timeout: 5
+
+# Clock skew (seconds) between control node and target that produces a warning.
+preflight_clock_skew_warn_seconds: 30

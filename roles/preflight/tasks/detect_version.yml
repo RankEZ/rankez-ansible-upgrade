@@ -76,3 +76,7 @@
       command: python3 "{{ _script }}" --input "{{ _ws }}/detection/clues.json"
       register: _detect_result
       changed_when: false
+      # Best-effort detection: a failure here must not abort the preflight
+      # play (which collects failures for one aggregate report instead of
+      # first-fail-abort). The recorded result is surfaced separately.
+      failed_when: false

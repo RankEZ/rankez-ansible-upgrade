@@ -298,7 +298,7 @@
 
 # ---------------------------------------------------- baseline
 - name: Snapshot baseline container state
-  command: docker ps --format {% raw %}{{.Names}}\t{{.Image}}\t{{.Status}}{% endraw %}
+  command: docker ps --format {% raw %}{{.Names}}|{{.Image}}|{{.Status}}{% endraw %}
   register: chk_baseline
   changed_when: false
   failed_when: false

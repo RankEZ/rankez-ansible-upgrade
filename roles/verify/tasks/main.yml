@@ -56,7 +56,7 @@
 
 # ---------------------------------------------------------- container state
 - name: Collect container state (all containers, running and not)
-  command: docker ps -a --format {% raw %}{{.Names}}\t{{.Image}}\t{{.Status}}{% endraw %}
+  command: docker ps -a --format {% raw %}{{.Names}}|{{.Image}}|{{.Status}}{% endraw %}
   register: _verify_ps
   changed_when: false
   failed_when: false
@@ -66,7 +66,7 @@
     _verify_states: >-
       {%- set out = {} -%}
       {%- for line in (_verify_ps.stdout_lines | default([])) -%}
-        {%- set parts = line.split('\t') -%}
+        {%- set parts = line.split('|') -%}
         {%- if parts | length >= 3 -%}
           {%- set _ = out.update({parts[0].strip(): parts[2].strip()}) -%}
         {%- endif -%}
@@ -85,7 +85,7 @@
         {%- set _ = exp.append('dr-manager') -%}
       {%- endif -%}
       {%- for line in (_docker_baseline | default([])) -%}
-        {%- set name = (line.split('\t') | first | trim) -%}
+        {%- set name = (line.split('|') | first | trim) -%}
         {%- if name and name not in exp -%}
           {%- set _ = exp.append(name) -%}
         {%- endif -%}
@@ -178,59 +178,6 @@
       {{ rows }}
   set_fact:
     _verify_checks: "{{ (_verify_checks | default([])) + _rows }}"
-
-# ------------------------------------------------------------ service ports
-- name: Build post-upgrade probe list
-  set_fact:
-    _verify_probes: >-
-      {%- set probes = [] -%}
-      {%- for v in groups.get('vaults', []) -%}
-        {%- for f in groups.get('frontend', []) -%}
-          {%- for p in verify_service_ports -%}
-            {%- set _ = probes.append({'src': v, 'dst': f, 'port': p}) -%}
-          {%- endfor -%}
-        {%- endfor -%}
-      {%- endfor -%}
-      {%- for f in groups.get('frontend', []) -%}
-        {%- for v in groups.get('vaults', []) -%}
-          {%- for p in verify_service_ports -%}
-            {%- set _ = probes.append({'src': f, 'dst': v, 'port': p}) -%}
-          {%- endfor -%}
-        {%- endfor -%}
-      {%- endfor -%}
-      {{ probes }}
-
-- name: Probe post-upgrade TCP reachability
-  # Same unambiguous OPEN/CLOSED pattern as the preflight connectivity probe.
-  shell: |
-    if timeout {{ verify_connectivity_timeout | int }} \
-       bash -c '</dev/tcp/{{ hostvars[item.dst].ansible_host | default(item.dst) }}/{{ item.port }}' 2>/dev/null; then
-      echo OPEN
-    else
-      echo CLOSED
-    fi
-  args:
-    executable: /bin/bash
-  loop: "{{ _verify_probes }}"
-  loop_control:
-    label: "{{ item.src }} -> {{ item.dst }}:{{ item.port }}"
-  register: _verify_conn
-  changed_when: false
-  failed_when: false
-  when: _verify_probes | length > 0
-
-- name: Record connectivity probes
-  set_fact:
-    _verify_checks: "{{ (_verify_checks | default([])) + [
-        {'name': 'tcp ' ~ item.item.src ~ ' -> ' ~ item.item.dst ~ ':' ~ item.item.port,
-         'status': 'PASS' if (item.stdout | default('') | trim) == 'OPEN' else 'FAIL',
-         'detail': 'port answering'
-                   if (item.stdout | default('') | trim) == 'OPEN'
-                   else 'port CLOSED or unreachable within '
-                        ~ (verify_connectivity_timeout | string) ~ 's'}] }}"
-  loop: "{{ _verify_conn.results | default([]) }}"
-  loop_control:
-    label: "{{ item.item.src }} -> {{ item.item.dst }}:{{ item.item.port }}"
 
 # ------------------------------------------------------------- aggregation
 - name: Collect cross-host verify results

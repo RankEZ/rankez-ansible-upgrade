@@ -62,9 +62,10 @@ Override the location with the `RANKEZ_UPGRADE_HOME` environment variable or the
 `--workspace` flag. `.env` resolution order: CLI flag → `./.env` in CWD (legacy, warned)
 → workspace `.env`.
 
-Run `./rankez-upgrade doctor` to print the resolved paths and verify python deps,
-ansible, docker, and curl. It also reports the release manifest's `generated_at`
-and age, warning if it is older than ~90 days.
+Run `./rankez-upgrade doctor` to print the resolved paths, verify python deps,
+ansible, docker, and curl, and report the verification status of every
+offline bundle found in the workspace. It also reports the release manifest's
+`generated_at` and age, warning if it is older than ~90 days.
 
 ---
 
@@ -150,8 +151,10 @@ Flags:
 * `--target X.Y.Z` — explicit target (default: latest).
 * `--force` — bypass the safe-path gate for a single hop.
 
-Every hop bundle is verified up front; progress is recorded in `state.json`
-(`completed_hops`), so a failed run resumes with `upgrade --auto-hops`.
+Every hop bundle is verified up front; each hop runs the no-downtime phases
+(check + stage) before its confirmation and downtime phases; progress is
+recorded in `state.json` (`completed_hops`), so a failed run resumes with
+`upgrade --auto-hops`.
 
 ---
 
@@ -184,18 +187,98 @@ git add manifest tools && git commit -m "chore: refresh release manifest" && git
 
 ---
 
-## The upgrade (what happens automatically)
+## The upgrade flow (what happens automatically)
 
-1. **Verify bundle** — assert every required tarball exists locally *before* anything is stopped.
-2. **Plan & confirm** — print the planned order/hosts/versions and ask you to type the
-   target version to continue.
-3. **Preflight** — check docker >=26, buildx, compose, install path, disk space; then
-   pause so you can take **VM snapshots**.
-4. **Graceful shutdown** — stop frontend components (CPM, PSM, PAC), then Vault.
-5. **Transfer packages** — copy only the needed `.tar.gz` files to `/tmp/rankez_upgrade`.
-6. **Upgrade vaults** — primary, then standby (validates DR status).
-7. **Upgrade frontend** — PAC, PSM (async), CPM.
-8. **Upgrade CP** — back up custom configs, upgrade, restore.
+Downtime starts only after every check has passed and every package is
+staged and verified on the targets:
+
+```text
+Phase 0  PLAN      (control node, read-only)   bundle.json + checksums,
+                                               release/component/CP match
+                                               vs the inventory, per-host
+                                               staging plan
+Phase 1  PREFLIGHT (targets, read-only)        tooling, OS/arch vs bundle,
+                                               disk math from real tarball
+                                               sizes, vault<->frontend
+                                               reachability, baseline
+                                               snapshot, clock skew; one
+                                               aggregate table - any failure
+                                               aborts BEFORE anything is
+                                               touched
+Phase 2  STAGE     (targets, no service impact) copy the tarballs each host
+                                               needs, sha256-verify on the
+                                               host (idempotent: matching
+                                               files are skipped), back up
+                                               compose/.env/config to
+                                               <install_path>/<comp>/backup-<ts>/
+Phase 3  CONFIRM   (operator)                   type the target version;
+                                               pause for VM snapshots
+Phase 4  CUTOVER   (targets)                    graceful shutdown (frontends
+                                               -> dr-manager -> vault), then
+                                               upgrade vaults (serial) ->
+                                               frontend (PAC/PSM/CPM) -> CP;
+                                               downtime start recorded
+Phase 5  VERIFY    (targets, read-only)         containers that were running
+                                               in the baseline are up again,
+                                               reported version == target
+                                               (install.conf/VERSION markers,
+                                               same detection as `check`;
+                                               missing markers warn, a
+                                               mismatch fails), service ports
+                                               answer; on failure: rollback
+                                               guidance (backup dirs, VM
+                                               snapshots, previous version),
+                                               NO auto-rollback
+Phase 6  CLEANUP   (targets)                    remove staged tarballs/tmp
+                                               dir (unless --keep-staged),
+                                               print summary incl. downtime
+                                               seconds (shutdown -> verify OK)
+```
+
+A failed VERIFY aborts the run before cleanup, so staged tarballs, config
+backups and extracted packages are kept for forensics.
+
+### Phase modes (tags)
+
+| Command | Phases | Notes |
+|---------|--------|-------|
+| `./rankez-upgrade upgrade --check` | 0-1 | same as `check.yml`; nothing is changed |
+| `./rankez-upgrade upgrade --stage-only` | 0-2 | pre-stage days before the window; no confirm, no downtime |
+| `./rankez-upgrade upgrade` | 0-6 | full flow (confirm + downtime) |
+| `./rankez-upgrade upgrade --keep-staged` | 0-6 | cleanup keeps the staged files on the targets |
+| `./rankez-upgrade upgrade --bundle-dir <dir>` | any | bundle root (contains `bundle.json`) or its `packages/` folder; overrides the inventory |
+
+The same phases are available via raw ansible tags: `--tags check`
+(phases 0-1), `--tags check,stage` (phases 0-2), `--tags cutover`
+(phases 3-4), `--tags verify`, `--tags cleanup`.
+
+Multi-hop chains (`upgrade --auto-hops`) run phases 0-2 for each hop
+*before* its confirmation and downtime phases, so a hop whose checks or
+staging fail never stops a service.
+
+---
+
+## Bundle metadata (bundle.json)
+
+Every `download` writes a self-describing, verifiable contract next to the
+tarballs:
+
+```text
+<workspace>/bundles/<os>-v<ver>/
+  bundle.json              schema 1: release_version, target_os/os_family,
+                           include_cp, per-component file/version/size/sha256,
+                           system_deps arch, installer provenance, tool@sha
+  packages/SHA256SUMS      plain `sha256sum -c` format
+  packages/pam-*.tar.gz
+```
+
+The Plan phase re-hashes everything (`scripts/lib/bundle.py verify`) and
+refuses to run on a damaged or mismatched bundle. `doctor` reports the
+verification status of every bundle found in the workspace. The onebox
+offline installer (repo B) consumes the same bundle:
+`install_onebox_offline.sh` verifies `packages/SHA256SUMS` and gates on the
+target OS/arch before installing - one bundle serves both the ansible
+upgrade and a fresh onebox install.
 
 ---
 
@@ -213,15 +296,20 @@ inventory with the correct user:
 **Docker / buildx / compose missing** — `check` reports these per host; install the
 Docker plugins on the target before continuing.
 
-**Missing tarball error** — the playbook asserts package existence up front. Run
-`./rankez-upgrade download --version <ver> --os rhel9|rhel10|ubuntu22|ubuntu24` to regenerate the bundle,
-or pass `--bundle-dir` to point at the `packages/` folder.
+**Missing / corrupt tarball error** — the Plan phase re-hashes every tarball
+against `bundle.json` + `packages/SHA256SUMS` before anything is touched.
+Run `./rankez-upgrade download --version <ver> --os rhel9|rhel10|ubuntu22|ubuntu24`
+to regenerate the bundle, or pass `--bundle-dir` pointing at the bundle root
+(contains `bundle.json`) or its `packages/` folder. `./rankez-upgrade doctor`
+shows the verification status of every bundle in the workspace.
 
 **`check` not recent** — `upgrade` refuses to run unless a check passed in the last 60
 minutes (marker in `state.json`). Re-run `./rankez-upgrade check`, or `--skip-check` to bypass.
 
-**Rollback** — there is no in-tool rollback; restore from the VM snapshots taken during
-preflight.
+**Rollback** — there is no in-tool rollback. The VERIFY phase prints guidance
+on failure: config backups live in `<install_path>/<comp>/backup-<ts>/`
+(taken during staging), and VM snapshots are taken at the confirm pause
+(services still running). Restore from those, then re-run `check`.
 
 ---
 
@@ -249,5 +337,7 @@ For installations outside `/opt`, pass `--install-path /data`; Ansible applies i
 component's `INSTALL_PATH` and uses it for shutdown and CP config backup/restore.
 
 ### Resuming a failed run
-`ansible-playbook` supports `--start-at-task="..."`. Snapshot the VMs at the end of
-preflight, so a failed run can be rolled back and resumed from a known-good point.
+`ansible-playbook` supports `--start-at-task="..."`. VM snapshots are taken
+at the confirm pause (all packages already staged and verified), so a failed
+run can be rolled back and resumed from a known-good point. A failed VERIFY
+keeps the staged files on the targets (cleanup has not run) for forensics.

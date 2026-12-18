@@ -238,12 +238,10 @@ Phase 0  PLAN      (control node, read-only)   bundle.json + checksums,
                                                staging plan
 Phase 1  PREFLIGHT (targets, read-only)        tooling, OS/arch vs bundle,
                                                disk math from real tarball
-                                               sizes, vault<->frontend
-                                               reachability, baseline
-                                               snapshot, clock skew; one
-                                               aggregate table - any failure
-                                               aborts BEFORE anything is
-                                               touched
+                                               sizes, baseline snapshot;
+                                               one aggregate table - any
+                                               failure aborts BEFORE
+                                               anything is touched
 Phase 2  STAGE     (targets, no service impact) copy the tarballs each host
                                                needs, sha256-verify on the
                                                host (idempotent: matching

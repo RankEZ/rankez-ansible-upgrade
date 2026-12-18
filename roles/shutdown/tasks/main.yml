@@ -1,4 +1,21 @@
 ---
+# Phase 4 CUTOVER - downtime starts HERE (only after plan/preflight/stage/
+# confirm all passed). Order: frontends (CPM -> PSM -> PAC) first, then
+# dr-manager, then the vault container. `docker compose stop` semantics kept.
+
+- name: Record downtime start time
+  set_fact:
+    _downtime_start: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}"
+    # Epoch copy: the cleanup role computes downtime seconds from this and
+    # the verify role's _downtime_end_epoch (plain integer arithmetic).
+    _downtime_start_epoch: "{{ lookup('pipe', 'date -u +%s') }}"
+
+- name: Announce shutdown start
+  debug:
+    msg: >-
+      Downtime starts at {{ _downtime_start }} on {{ inventory_hostname }}
+      (order: frontends -> dr-manager -> vault).
+
 - name: Stop CPM
   command: docker compose stop
   args:

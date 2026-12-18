@@ -12,12 +12,16 @@ INV=""
 SSH_KEY=""
 SSH_PORT=""
 INSECURE=""
+EXTRA_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         -i|--inventory) INV="$2"; shift 2 ;;
         --ssh-key) SSH_KEY="$2"; shift 2 ;;
         --ssh-port) SSH_PORT="$2"; shift 2 ;;
         --insecure-ssh) INSECURE="-o StrictHostKeyChecking=no" ; shift ;;
+        # Passthrough for ansible-playbook -e KEY=*** (bundle dir,
+        # upgrade_version, ...). Extra args never change check semantics.
+        -e) EXTRA_ARGS+=(-e "$2"); shift 2 ;;
         *) INV="$1"; shift ;;
     esac
 done
@@ -51,7 +55,7 @@ fi
 # 2. Read-only checks (sudo / disk / docker / buildx / compose) via check.yml.
 echo ""
 echo "==> Running access + prerequisite checks (no changes to targets)..."
-if ! ansible-playbook -i "$INV" "$REPO_ROOT/check.yml"; then
+if ! ansible-playbook -i "$INV" "$REPO_ROOT/check.yml" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}; then
     echo ""
     echo "Checks FAILED. See output above for per-host failures." >&2
     echo "  - sudo failure: re-run the playbook with --ask-become-pass (-K)."

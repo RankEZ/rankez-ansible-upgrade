@@ -1,0 +1,13 @@
+---
+# Phase 1 PREFLIGHT play - imported by upgrade.yml (full flow) and check.yml
+# (phases 0-1 only). Read-only on the targets; any_errors_fatal makes the
+# final aggregate-abort task stop the WHOLE run before stage/shutdown.
+
+- name: Preflight checks (read-only)
+  hosts: all
+  gather_facts: no
+  become: yes
+  any_errors_fatal: true
+  tags: [check]  # phase 0-1 modes: --tags check / --tags check,stage
+  roles:
+    - preflight

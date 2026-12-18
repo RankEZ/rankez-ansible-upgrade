@@ -1,0 +1,323 @@
+---
+# Phase 5 VERIFY - post-upgrade health, per host.
+#
+# Collected (never first-fail-abort), same pattern as preflight:
+#   - every container that was running in the preflight baseline (plus the
+#     known vault / dr-manager containers on vault hosts) must be running
+#     again after the upgrade,
+#   - the version reported by the existing detection logic (install.conf /
+#     VERSION markers under install_path, credprov canonicalised to cp) must
+#     equal the target version for every component on this host; a component
+#     with no reportable marker is a WARN (detection is best-effort), a
+#     MISMATCH is a FAIL,
+#   - the vault <-> frontend service ports must answer again.
+#
+# On any FAIL the play prints rollback guidance (config backup dirs created
+# during staging, VM snapshot reminder, previous version) and fails. There
+# is NO automatic rollback; the play's any_errors_fatal aborts the run
+# BEFORE cleanup, so staged files and backups are kept for forensics.
+#
+# The play-level facts from earlier phases (_docker_baseline,
+# _downtime_start_epoch, _config_backup_ts) persist across plays within the
+# same ansible-playbook run; every lookup here has a | default() guard so a
+# tag-filtered run (e.g. --tags verify) still works.
+
+# ------------------------------------------------------------- components
+- name: Compute components present on this host
+  set_fact:
+    _verify_components: >-
+      {%- set comps = [] -%}
+      {%- if inventory_hostname in groups.get('vaults', []) -%}
+        {%- set _ = comps.append('vault') -%}
+      {%- endif -%}
+      {%- if inventory_hostname in groups.get('pac', []) -%}
+        {%- set _ = comps.append('pac') -%}
+      {%- endif -%}
+      {%- if inventory_hostname in groups.get('psm', []) -%}
+        {%- set _ = comps.append('psm') -%}
+      {%- endif -%}
+      {%- if inventory_hostname in groups.get('cpm', []) -%}
+        {%- set _ = comps.append('cpm') -%}
+      {%- endif -%}
+      {%- if inventory_hostname in groups.get('cp', []) -%}
+        {%- set _ = comps.append('cp') -%}
+      {%- endif -%}
+      {{ comps }}
+
+- name: Compute expected component versions
+  set_fact:
+    _verify_expected: >-
+      {%- set out = {} -%}
+      {%- for comp in _verify_components -%}
+        {%- set _ = out.update({comp: (component_versions | default({})).get(
+                comp, upgrade_version | default('unknown'))}) -%}
+      {%- endfor -%}
+      {{ out }}
+
+# ---------------------------------------------------------- container state
+- name: Collect container state (all containers, running and not)
+  command: docker ps -a --format {% raw %}{{.Names}}\t{{.Image}}\t{{.Status}}{% endraw %}
+  register: _verify_ps
+  changed_when: false
+  failed_when: false
+
+- name: Parse container states (name -> status)
+  set_fact:
+    _verify_states: >-
+      {%- set out = {} -%}
+      {%- for line in (_verify_ps.stdout_lines | default([])) -%}
+        {%- set parts = line.split('\t') -%}
+        {%- if parts | length >= 3 -%}
+          {%- set _ = out.update({parts[0].strip(): parts[2].strip()}) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Build expected running-container list
+  # Known containers on vault hosts (the shutdown/upgrade roles stop and
+  # restart exactly these) plus every container that was running in the
+  # preflight baseline snapshot.
+  set_fact:
+    _verify_expected_containers: >-
+      {%- set exp = [] -%}
+      {%- if inventory_hostname in groups.get('vaults', []) -%}
+        {%- set _ = exp.append('vault') -%}
+        {%- set _ = exp.append('dr-manager') -%}
+      {%- endif -%}
+      {%- for line in (_docker_baseline | default([])) -%}
+        {%- set name = (line.split('\t') | first | trim) -%}
+        {%- if name and name not in exp -%}
+          {%- set _ = exp.append(name) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ exp }}
+
+- name: Record docker-ps collection
+  set_fact:
+    _verify_checks: "{{ (_verify_checks | default([])) + [
+        {'name': 'docker ps (post-upgrade)',
+         'status': 'PASS' if (_verify_ps.rc | default(1)) == 0 else 'FAIL',
+         'detail': 'container state collected'
+                   if (_verify_ps.rc | default(1)) == 0
+                   else 'docker ps failed: '
+                        ~ (_verify_ps.msg | default('') | string)}] }}"
+
+- name: Record container-running checks
+  set_fact:
+    _verify_checks: "{{ (_verify_checks | default([])) + [
+        {'name': 'container ' ~ item ~ ' running',
+         'status': 'PASS'
+                   if (_verify_states.get(item, '') | trim).startswith('Up')
+                   else 'FAIL',
+         'detail': _verify_states.get(item, '')
+                   if (_verify_states.get(item, '') | trim).startswith('Up')
+                   else ('container not found in docker ps -a output'
+                         if item not in _verify_states
+                         else 'exists but not running: '
+                              ~ _verify_states.get(item, ''))}] }}"
+  loop: "{{ _verify_expected_containers }}"
+  when: (_verify_ps.rc | default(1)) == 0
+
+# --------------------------------------------------------- reported versions
+- name: Collect version markers (install.conf / VERSION under install_path)
+  # Same detection logic as roles/preflight/tasks/detect_version.yml.
+  shell: |
+    set -o pipefail
+    for d in "{{ install_path | default('/opt') }}"/*/; do
+      [ -d "$d" ] || continue
+      comp=$(basename "$d")
+      ver=$(grep -hoE '[0-9]+\.[0-9]+\.[0-9]+' \
+            "$d"/install.conf "$d"/VERSION "$d"/version 2>/dev/null \
+            | sort -V | tail -n 1)
+      [ -n "$ver" ] && echo "$comp=$ver"
+    done
+    exit 0
+  args:
+    executable: /bin/bash
+  register: _verify_markers
+  changed_when: false
+  failed_when: false
+
+- name: Parse reported versions (credprov canonicalised to cp)
+  set_fact:
+    _verify_reported: >-
+      {%- set canon = {'vault': 'vault', 'pac': 'pac', 'psm': 'psm',
+                       'cpm': 'cpm', 'credprov': 'cp', 'cp': 'cp',
+                       'credential': 'cp'} -%}
+      {%- set out = {} -%}
+      {%- for line in (_verify_markers.stdout_lines | default([])) -%}
+        {%- set kv = line.split('=', 1) -%}
+        {%- if kv | length == 2 -%}
+          {%- set key = canon.get(kv[0].strip(), kv[0].strip()) -%}
+          {%- set _ = out.update({key: kv[1].strip()}) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Record version checks
+  vars:
+    _rows: >-
+      {%- set rows = [] -%}
+      {%- for comp, expected in _verify_expected.items() -%}
+        {%- set reported = _verify_reported.get(comp, '') -%}
+        {%- if not reported -%}
+          {%- set status = 'WARN' -%}
+          {%- set detail = 'no version reported by install.conf/VERSION '
+                           ~ '(detection is best-effort) - confirm manually' -%}
+        {%- elif reported != expected -%}
+          {%- set status = 'FAIL' -%}
+          {%- set detail = 'reported ' ~ reported ~ ', expected ' ~ expected -%}
+        {%- else -%}
+          {%- set status = 'PASS' -%}
+          {%- set detail = 'reported ' ~ reported -%}
+        {%- endif -%}
+        {%- set _ = rows.append({'name': 'version ' ~ comp,
+                                  'status': status,
+                                  'detail': detail ~ '; target ' ~ expected}) -%}
+      {%- endfor -%}
+      {{ rows }}
+  set_fact:
+    _verify_checks: "{{ (_verify_checks | default([])) + _rows }}"
+
+# ------------------------------------------------------------ service ports
+- name: Build post-upgrade probe list
+  set_fact:
+    _verify_probes: >-
+      {%- set probes = [] -%}
+      {%- for v in groups.get('vaults', []) -%}
+        {%- for f in groups.get('frontend', []) -%}
+          {%- for p in verify_service_ports -%}
+            {%- set _ = probes.append({'src': v, 'dst': f, 'port': p}) -%}
+          {%- endfor -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {%- for f in groups.get('frontend', []) -%}
+        {%- for v in groups.get('vaults', []) -%}
+          {%- for p in verify_service_ports -%}
+            {%- set _ = probes.append({'src': f, 'dst': v, 'port': p}) -%}
+          {%- endfor -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ probes }}
+
+- name: Probe post-upgrade TCP reachability
+  # Same unambiguous OPEN/CLOSED pattern as the preflight connectivity probe.
+  shell: |
+    if timeout {{ verify_connectivity_timeout | int }} \
+       bash -c '</dev/tcp/{{ hostvars[item.dst].ansible_host | default(item.dst) }}/{{ item.port }}' 2>/dev/null; then
+      echo OPEN
+    else
+      echo CLOSED
+    fi
+  args:
+    executable: /bin/bash
+  loop: "{{ _verify_probes }}"
+  loop_control:
+    label: "{{ item.src }} -> {{ item.dst }}:{{ item.port }}"
+  register: _verify_conn
+  changed_when: false
+  failed_when: false
+  when: _verify_probes | length > 0
+
+- name: Record connectivity probes
+  set_fact:
+    _verify_checks: "{{ (_verify_checks | default([])) + [
+        {'name': 'tcp ' ~ item.item.src ~ ' -> ' ~ item.item.dst ~ ':' ~ item.item.port,
+         'status': 'PASS' if (item.stdout | default('') | trim) == 'OPEN' else 'FAIL',
+         'detail': 'port answering'
+                   if (item.stdout | default('') | trim) == 'OPEN'
+                   else 'port CLOSED or unreachable within '
+                        ~ (verify_connectivity_timeout | string) ~ 's'}] }}"
+  loop: "{{ _verify_conn.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.src }} -> {{ item.item.dst }}:{{ item.item.port }}"
+
+# ------------------------------------------------------------- aggregation
+- name: Collect cross-host verify results
+  set_fact:
+    _all_verify: >-
+      {%- set rows = [] -%}
+      {%- for h in ansible_play_hosts -%}
+        {%- for c in (hostvars[h].get('_verify_checks') | default([])) -%}
+          {%- set _ = rows.append({'host': h, 'check': c.name,
+                                   'status': c.status, 'detail': c.detail}) -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ rows }}
+
+- name: Print verify summary table
+  debug:
+    msg: |-
+      {% for r in _all_verify %}
+      {{ '%-16s  %-52s  %-4s  %s' | format(r.host, r.check, r.status, r.detail) }}
+      {% endfor %}
+  run_once: true
+  delegate_to: localhost
+
+- name: Find config backup dirs (rollback guidance)
+  shell: ls -d {{ install_path | default('/opt') }}/*/backup-* 2>/dev/null | sort | tail -n 10 || true
+  register: _verify_backups
+  changed_when: false
+  failed_when: false
+
+# ------------------------------------------------------- success / failure
+- name: Record verify end time (downtime ends when verify passes)
+  set_fact:
+    _downtime_end_epoch: "{{ lookup('pipe', 'date -u +%s') }}"
+  when: _all_verify | selectattr('status', 'equalto', 'FAIL') | list | length == 0
+
+- name: Fail with rollback guidance when verification failed
+  vars:
+    # YAML double-quoted: unescapes to a real newline BEFORE Jinja sees it
+    # (Jinja string literals keep '\n' literal - verified on ansible-core 2.22).
+    _nl: "\n"
+    _fails: >-
+      {%- set f = [] -%}
+      {%- for r in _all_verify if r.status == 'FAIL' -%}
+        {%- set _ = f.append('[' ~ r.host ~ '] ' ~ r.check ~ ': ' ~ r.detail) -%}
+      {%- endfor -%}
+      {{ f }}
+    _fails_text: >-
+      {%- set lines = [] -%}
+      {%- for r in _all_verify if r.status == 'FAIL' -%}
+        {%- set _ = lines.append('  [' ~ r.host ~ '] ' ~ r.check ~ ': '
+                                  ~ r.detail) -%}
+      {%- endfor -%}
+      {{ lines | join(_nl) }}
+    _backup_list: >-
+      {%- set b = (_verify_backups.stdout_lines | default([])) -%}
+      {{ b if b else ['(no backup-* dirs found under '
+                      ~ (install_path | default('/opt')) ~ '/<component>/)'] }}
+    _backups_text: >-
+      {%- set lines = [] -%}
+      {%- for b in _backup_list -%}
+        {%- set _ = lines.append('          ' ~ b) -%}
+      {%- endfor -%}
+      {{ lines | join(_nl) }}
+    _elapsed: >-
+      {%- if _downtime_start_epoch is defined -%}
+        {{ (lookup('pipe', 'date -u +%s') | int)
+           - (_downtime_start_epoch | int) }}
+      {%- else -%}
+        n/a (downtime start not recorded)
+      {%- endif -%}
+  fail:
+    msg: |-
+      POST-UPGRADE VERIFY FAILED - the upgrade did not complete cleanly.
+      {{ (_fails | length) }} failure(s):
+      {{ _fails_text }}
+
+      ROLLBACK GUIDANCE (no automatic rollback was performed):
+        - Previous version: {{ current_version | default('(unknown - check state.json, the VM images, or the install.conf backups)') }}
+        - Config backups taken during staging:
+      {{ _backups_text }}
+        - VM snapshots: revert the target VMs to the snapshots taken at the
+          confirm pause (services were still running at that point).
+        - Downtime so far: {{ _elapsed }}
+        - Staged packages were NOT cleaned up (cleanup runs only after a
+          passing verify); inspect them under
+          {{ remote_tmp_dir | default('/tmp/rankez_upgrade') }}.
+
+      Restore, then re-run './rankez-upgrade check' before trying the
+      upgrade again.
+  when: _all_verify | selectattr('status', 'equalto', 'FAIL') | list | length > 0

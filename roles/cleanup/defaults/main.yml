@@ -1,0 +1,7 @@
+---
+# Cleanup behaviour; override in the inventory ([all:vars]) or with -e.
+#
+# keep_staged=true keeps the staged tarballs and extracted packages on the
+# targets (useful for debugging or a quick re-run); the CLI passes it via
+# `--keep-staged` (-e keep_staged=true). Default: remove everything.
+keep_staged: false

@@ -1,0 +1,98 @@
+---
+# Phase 2 STAGE - no service is touched here.
+#
+#   - create the staging directory,
+#   - copy ONLY the tarballs this host needs (from bundle.json),
+#   - skip files already present with a matching sha256 (resume-friendly),
+#   - verify every staged file on the host against packages/SHA256SUMS,
+#   - back up compose/.env/config to <install_path>/<comp>/backup-<ts>/.
+#
+# Any failure (including a checksum mismatch) aborts the run before the
+# shutdown play (any_errors_fatal on the stage play).
+
+- name: Create staging directory
+  file:
+    path: "{{ remote_tmp_dir }}"
+    state: directory
+    mode: '0755'
+
+- name: Compute config backup timestamp
+  set_fact:
+    _config_backup_ts: "{{ lookup('pipe', 'date +%Y%m%d-%H%M%S') }}"
+
+- name: Copy SHA256SUMS to the staging directory
+  copy:
+    src: "{{ _bundle_root }}/packages/SHA256SUMS"
+    dest: "{{ remote_tmp_dir }}/SHA256SUMS"
+    mode: '0644'
+
+- name: Hash tarballs already present in the staging directory
+  shell: |
+    cd "{{ remote_tmp_dir }}" 2>/dev/null || exit 0
+    for f in {{ _stage_packages | map(attribute='file') | map('basename') | join(' ') }}; do
+      [ -f "$f" ] && sha256sum "$f"
+    done
+    exit 0
+  register: _existing_hashes
+  changed_when: false
+  when: _stage_packages | length > 0
+
+- name: Index existing checksums
+  set_fact:
+    _staged_hashes: >-
+      {%- set out = {} -%}
+      {%- for line in (_existing_hashes.stdout_lines | default([])) -%}
+        {%- set parts = line.split() -%}
+        {%- if parts | length == 2 -%}
+          {%- set _ = out.update({parts[1]: parts[0]}) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Copy needed tarballs (skip files already present with matching sha256)
+  copy:
+    src: "{{ _bundle_root }}/{{ item.file }}"
+    dest: "{{ remote_tmp_dir }}/{{ item.file | basename }}"
+    mode: '0644'
+  loop: "{{ _stage_packages }}"
+  when: (_staged_hashes | default({}))[item.file | basename] | default('') != item.sha256
+
+- name: Verify staged tarballs against SHA256SUMS on the host
+  shell: |
+    cd "{{ remote_tmp_dir }}"
+    sha256sum -c --ignore-missing SHA256SUMS
+  register: _sha_verify
+  changed_when: false
+
+- name: Build config backup item list
+  set_fact:
+    _backup_items: >-
+      {%- set items = [] -%}
+      {%- for comp in _host_components -%}
+        {%- if comp in component_install_dirs -%}
+          {%- for rel in config_backup_dirs -%}
+            {%- set _ = items.append({'comp': comp,
+                                      'dir': component_install_dirs[comp],
+                                      'rel': rel}) -%}
+          {%- endfor -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ items }}
+
+- name: Stat config items to back up
+  stat:
+    path: "{{ install_path | default('/opt') }}/{{ item.dir }}/{{ item.rel }}"
+  loop: "{{ _backup_items }}"
+  loop_control:
+    label: "{{ item.dir }}/{{ item.rel }}"
+  register: _backup_stat
+
+- name: Back up compose/.env/config before staging
+  copy:
+    src: "{{ install_path | default('/opt') }}/{{ item.item.dir }}/{{ item.item.rel }}"
+    dest: "{{ install_path | default('/opt') }}/{{ item.item.dir }}/backup-{{ _config_backup_ts }}/{{ item.item.rel | basename }}"
+    remote_src: true
+  loop: "{{ _backup_stat.results }}"
+  loop_control:
+    label: "{{ item.item.dir }}/{{ item.item.rel }}"
+  when: item.stat.exists

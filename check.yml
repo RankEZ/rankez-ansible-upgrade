@@ -1,16 +1,9 @@
 ---
-- name: Pre-upgrade access checks (read-only, no changes to targets)
-  hosts: all
-  become: yes
-  gather_facts: no
-  roles:
-    - role: preflight
-      tags: [check]
+# Pre-upgrade check = phases 0-1 only: Plan (bundle metadata + checksums)
+# and Preflight (read-only host checks). No changes to targets; no services
+# are touched. Version detection runs inside the preflight role.
+- name: Plan (read bundle metadata, verify checksums, compare with target)
+  import_playbook: plan.yml
 
-- name: Detect installed component versions (read-only)
-  hosts: all
-  become: yes
-  gather_facts: no
-  tasks:
-    - import_tasks: roles/preflight/tasks/detect_version.yml
-      tags: [check]
+- name: Preflight checks (read-only)
+  import_playbook: preflight.yml

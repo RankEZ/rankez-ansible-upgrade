@@ -32,6 +32,9 @@ onebox-offline-*
 state.json
 bundles/
 
+# Stray bundle output from the $(pwd)/${BUNDLE_DIR} path bug (legacy artifact)
+/Users/
+
 # Internal planning and tools (do not commit)
 PLAN*.md
 tools/

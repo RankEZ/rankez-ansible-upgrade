@@ -7,9 +7,11 @@ Called by `rankez-upgrade upgrade --auto-hops`. Loads the plan written by
   1. pre-verifies EVERY hop's bundle exists (before any downtime),
   2. writes a hop vars file ({upgrade_version, component_versions,
      local_bundle_dir, current_version}),
-  3. confirms the hop (type the target version),
-  4. runs `ansible-playbook -i <inventory> upgrade.yml -e @<hop_vars>`,
-  5. records the completed hop (resume point) in state.json.
+  3. runs the no-downtime phases for this hop (Plan + Preflight + Stage via
+     `--tags check,stage`); the downtime phases only run when they pass,
+  4. confirms the hop (type the target version),
+  5. runs `ansible-playbook -i <inventory> upgrade.yml -e @<hop_vars>`,
+  6. records the completed hop (resume point) in state.json.
 
 On failure it stops and prints a resume hint. `--allow-inferred` is required
 when the plan contains inferred (non-documented) hops; without it, inferred
@@ -115,12 +117,27 @@ def main() -> int:
                 lines.append(f"{k}: {v}")
         vars_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+        # Safety gate: run the no-downtime phases (Plan + Preflight + Stage)
+        # for this hop FIRST. The downtime phases (confirm, shutdown,
+        # upgrade) only run when every check passed and every package is
+        # staged and verified on the targets.
+        print(f"==> Hop {i+1}/{len(hops)}: {hop['from']} -> {hop['to']}: "
+              f"check + stage (no downtime)")
+        staged_cmd = ["ansible-playbook", "-i", inv, f"{args.repo}/upgrade.yml",
+                      "-e", f"@{vars_path}", "--tags", "check,stage"]
+        r = subprocess.run(staged_cmd)
+        if r.returncode != 0:
+            print(f"Hop {key} check/stage failed (rc={r.returncode}); nothing "
+                  f"was stopped. Fix the issues above, then resume with: "
+                  f"./rankez-upgrade upgrade --auto-hops --resume",
+                  file=sys.stderr)
+            return r.returncode
+
         if not args.yes and not _confirm(hop):
             print("Aborted.", file=sys.stderr)
             return 1
 
         cmd = ["ansible-playbook", "-i", inv, f"{args.repo}/upgrade.yml", "-e", f"@{vars_path}"]
-        print(f"==> Hop {i+1}/{len(hops)}: {hop['from']} -> {hop['to']}")
         r = subprocess.run(cmd)
         if r.returncode != 0:
             print(f"Hop {key} failed (rc={r.returncode}). "

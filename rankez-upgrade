@@ -29,6 +29,12 @@ Commands:
 
 Upgrade flags: --current-version X --target X --auto-hops --allow-inferred
                --force --skip-check
+Phase modes:   --check               run Plan+Preflight only (no changes)
+               --stage-only          run through Stage (no confirm, no downtime)
+               --keep-staged         keep staged tarballs on targets after the
+                                     upgrade (cleanup skips removal)
+               --bundle-dir DIR      bundle root (contains bundle.json) or its
+                                     packages/ folder; overrides the inventory
 Run './rankez-upgrade <command> --help' where supported for per-command flags.
 USAGE
 }
@@ -111,6 +117,8 @@ PYEOF
 
 upgrade_cmd() {
     local skip_check=0 force=0 auto_hops=0 allow_inferred=0
+    local mode_check=0 mode_stage=0 keep_staged=0
+    local bundle_dir=""
     local args=() cur="" target=""
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -118,12 +126,41 @@ upgrade_cmd() {
             --force) force=1 ;;
             --auto-hops|--resume) auto_hops=1 ;;
             --allow-inferred) allow_inferred=1 ;;
+            --check) mode_check=1 ;;
+            --stage-only) mode_stage=1 ;;
+            --keep-staged) keep_staged=1 ;;
+            --bundle-dir) bundle_dir="$2"; shift ;;
             --current-version|--current) cur="$2"; shift ;;
             --target) target="$2"; shift ;;
             *) args+=("$1") ;;
         esac
         shift
     done
+
+    local inv="$(rankez_workspace)/inventory/inventory.ini"
+
+    # --check / --stage-only are explicit phase-limited modes: they run
+    # before the installed-version / plan machinery and never stop a
+    # service. --check = phases Plan+Preflight; --stage-only = phases
+    # Plan+Preflight+Stage (tags: the cutover plays are excluded).
+    if [ "$mode_check" -eq 1 ] || [ "$mode_stage" -eq 1 ]; then
+        if [ ! -f "$inv" ]; then
+            echo "Error: inventory not found at $inv. Run './rankez-upgrade inventory' first." >&2
+            exit 1
+        fi
+        local mode_extra=()
+        [ -n "$bundle_dir" ] && mode_extra+=(-e "local_bundle_dir=${bundle_dir}")
+        [ -n "$target" ] && mode_extra+=(-e "upgrade_version=${target}")
+        if [ "$mode_check" -eq 1 ]; then
+            echo "==> Check-only mode: phases Plan + Preflight (nothing is changed)"
+            check_cmd -i "$inv" ${mode_extra[@]+"${mode_extra[@]}"}
+            exit $?
+        fi
+        echo "==> Stage-only mode: phases Plan + Preflight + Stage (no confirm, no downtime)"
+        ansible-playbook -i "$inv" "$REPO_ROOT/upgrade.yml" --tags check,stage \
+            ${mode_extra[@]+"${mode_extra[@]}"}
+        exit $?
+    fi
 
     # Resolve the installed (current) version.
     if [ -z "$cur" ]; then
@@ -184,11 +221,12 @@ upgrade_cmd() {
         fi
     fi
 
-    local inv="$(rankez_workspace)/inventory/inventory.ini"
     echo "==> Running upgrade with inventory: $inv"
     local extra=()
     extra+=(-e "current_version=${cur}")
     [ -n "$target" ] && extra+=(-e "upgrade_version=${target}")
+    [ -n "$bundle_dir" ] && extra+=(-e "local_bundle_dir=${bundle_dir}")
+    [ "$keep_staged" -eq 1 ] && extra+=(-e "keep_staged=true")
     ansible-playbook -i "$inv" "$REPO_ROOT/upgrade.yml" \
         "${extra[@]+"${extra[@]}"}" "${args[@]+"${args[@]}"}"
 }

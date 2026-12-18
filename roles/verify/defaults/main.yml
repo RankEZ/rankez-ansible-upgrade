@@ -1,0 +1,11 @@
+---
+# Post-upgrade verification tuning; override in the inventory ([all:vars])
+# or with -e.
+
+# TCP ports that must answer again after the upgrade. Defaults to the
+# preflight connectivity port list when that role has been loaded (full
+# upgrade flow); falls back to 443 otherwise.
+verify_service_ports: "{{ preflight_connectivity_ports | default([443]) }}"
+
+# Seconds to wait for each TCP probe before reporting it as failed.
+verify_connectivity_timeout: 5
